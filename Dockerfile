@@ -3,7 +3,7 @@
 
 FROM node:22-alpine AS build
 WORKDIR /repo
-COPY package.json package-lock.json ./
+COPY package.json package-lock.json tsconfig.base.json ./
 COPY packages/shared/package.json packages/shared/
 COPY apps/api/package.json apps/api/
 RUN npm ci --workspace @architect/api --workspace @architect/shared --include-workspace-root=false --ignore-scripts
