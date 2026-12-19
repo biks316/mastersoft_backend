@@ -9,9 +9,10 @@ Parameters:
   VpcCidr:
     Type: String
     Default: 10.20.0.0/16
-  GitHubRepo:
+  GitHubOidcSubjectPrefix:
     Type: String
-    Default: biks316/mastersoft_backend
+    Default: repo:biks316@172456881/mastersoft_backend@1503705136
+    Description: Immutable subject prefix. The repo uses GitHub's immutable subject claim (owner and repo IDs). Get it with gh api repos/OWNER/REPO/actions/oidc/customization/sub.
   GitHubBranch:
     Type: String
     Default: main
@@ -108,7 +109,7 @@ Resources:
             Condition:
               StringEquals:
                 token.actions.githubusercontent.com:aud: sts.amazonaws.com
-                token.actions.githubusercontent.com:sub: !Sub repo:${GitHubRepo}:environment:${Environment}
+                token.actions.githubusercontent.com:sub: !Sub "${GitHubOidcSubjectPrefix}:environment:${Environment}"
       Policies:
         - PolicyName: deploy-api
           PolicyDocument:
