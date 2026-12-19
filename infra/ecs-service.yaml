@@ -6,11 +6,9 @@ Parameters:
     Type: String
     AllowedValues: [dev, test, prod]
     Default: dev
-  VpcId:
-    Type: AWS::EC2::VPC::Id
-  PublicSubnetIds:
-    Type: List<AWS::EC2::Subnet::Id>
-    Description: At least two subnets in different AZs.
+  VpcCidr:
+    Type: String
+    Default: 10.20.0.0/16
   GitHubRepo:
     Type: String
     Default: biks316/mastersoft_backend
@@ -20,8 +18,8 @@ Parameters:
   CreateOidcProvider:
     Type: String
     AllowedValues: ["true", "false"]
-    Default: "true"
-    Description: Set to false if the account already has the GitHub OIDC provider.
+    Default: "false"
+    Description: Set to true only if the account has no GitHub OIDC provider yet (one per account).
   ContainerPort:
     Type: Number
     Default: 8080
@@ -150,12 +148,78 @@ Resources:
                 Resource:
                   - !Ref Service
 
-  # ---------- Network ----------
+  # ---------- Network (dedicated VPC: two public subnets in two AZs, no NAT, no cost) ----------
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: !Ref VpcCidr
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - { Key: Name, Value: !Sub "architect-${Environment}" }
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - { Key: Name, Value: !Sub "architect-${Environment}" }
+
+  InternetGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref Vpc
+      InternetGatewayId: !Ref InternetGateway
+
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+
+  PublicRoute:
+    Type: AWS::EC2::Route
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  PublicSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      CidrBlock: !Select [0, !Cidr [!GetAtt Vpc.CidrBlock, 2, 8]]
+      MapPublicIpOnLaunch: true
+      Tags:
+        - { Key: Name, Value: !Sub "architect-${Environment}-public-a" }
+
+  PublicSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      CidrBlock: !Select [1, !Cidr [!GetAtt Vpc.CidrBlock, 2, 8]]
+      MapPublicIpOnLaunch: true
+      Tags:
+        - { Key: Name, Value: !Sub "architect-${Environment}-public-b" }
+
+  PublicSubnetARouteAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnetA
+      RouteTableId: !Ref PublicRouteTable
+
+  PublicSubnetBRouteAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnetB
+      RouteTableId: !Ref PublicRouteTable
+
   AlbSecurityGroup:
     Type: AWS::EC2::SecurityGroup
     Properties:
       GroupDescription: Public HTTP to the ALB
-      VpcId: !Ref VpcId
+      VpcId: !Ref Vpc
       SecurityGroupIngress:
         - IpProtocol: tcp
           FromPort: 80
@@ -166,7 +230,7 @@ Resources:
     Type: AWS::EC2::SecurityGroup
     Properties:
       GroupDescription: API tasks accept traffic only from the ALB
-      VpcId: !Ref VpcId
+      VpcId: !Ref Vpc
       SecurityGroupIngress:
         - IpProtocol: tcp
           FromPort: !Ref ContainerPort
@@ -179,7 +243,7 @@ Resources:
       Name: !Sub architect-${Environment}
       Scheme: internet-facing
       Type: application
-      Subnets: !Ref PublicSubnetIds
+      Subnets: [!Ref PublicSubnetA, !Ref PublicSubnetB]
       SecurityGroups: [!GetAtt AlbSecurityGroup.GroupId]
 
   TargetGroup:
@@ -189,7 +253,7 @@ Resources:
       Port: !Ref ContainerPort
       Protocol: HTTP
       TargetType: ip
-      VpcId: !Ref VpcId
+      VpcId: !Ref Vpc
       HealthCheckPath: /health
       HealthCheckIntervalSeconds: 30
       HealthyThresholdCount: 2
@@ -258,7 +322,7 @@ Resources:
       NetworkConfiguration:
         AwsvpcConfiguration:
           AssignPublicIp: ENABLED
-          Subnets: !Ref PublicSubnetIds
+          Subnets: [!Ref PublicSubnetA, !Ref PublicSubnetB]
           SecurityGroups: [!GetAtt ServiceSecurityGroup.GroupId]
       LoadBalancers:
         - ContainerName: api
