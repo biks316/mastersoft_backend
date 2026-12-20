@@ -36,6 +36,8 @@ export interface AppDeps {
   log?: (entry: Record<string, unknown>) => void;
   /** Largest request body accepted, in bytes. */
   maxBodyBytes?: number;
+  /** Browser origins allowed to call the API, e.g. http://localhost:3000. Empty means no CORS. */
+  allowedOrigins?: string[];
 }
 
 const MAX_BODY_DEFAULT = 1_000_000;
@@ -85,8 +87,26 @@ export function createRequestHandler(deps: AppDeps) {
   const log = deps.log ?? ((entry) => console.log(JSON.stringify(entry)));
   const maxBody = deps.maxBodyBytes ?? MAX_BODY_DEFAULT;
 
+  const allowed = new Set(deps.allowedOrigins ?? []);
+
   return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     const started = Date.now();
+    const origin = req.headers["origin"];
+    const originAllowed = typeof origin === "string" && allowed.has(origin);
+    if (originAllowed) {
+      res.setHeader("access-control-allow-origin", origin);
+      res.setHeader("vary", "Origin");
+    }
+    if (req.method === "OPTIONS" && originAllowed) {
+      // Preflight: browsers send this before a cross-origin call with a bearer token.
+      res.writeHead(204, {
+        "access-control-allow-methods": "GET, POST, OPTIONS",
+        "access-control-allow-headers": "authorization, content-type, x-request-id",
+        "access-control-max-age": "600",
+      });
+      res.end();
+      return;
+    }
     const incoming = req.headers["x-request-id"];
     const traceId = typeof incoming === "string" && TRACE_ID.test(incoming) ? incoming : randomUUID();
     const method = req.method ?? "GET";

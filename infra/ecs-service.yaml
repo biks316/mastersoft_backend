@@ -39,6 +39,10 @@ Parameters:
   AuthTeamClaim:
     Type: String
     Default: custom:team_id
+  AllowedOrigins:
+    Type: String
+    Default: ""
+    Description: Comma-separated browser origins allowed to call the API, e.g. http://localhost:3000. Empty disables CORS.
     Description: Token claim that holds the team id.
   ImageTag:
     Type: String
@@ -418,6 +422,8 @@ Resources:
               Value: !Ref AuthJwksUrl
             - Name: AUTH_TEAM_CLAIM
               Value: !Ref AuthTeamClaim
+            - Name: ALLOWED_ORIGINS
+              Value: !Ref AllowedOrigins
           LogConfiguration:
             LogDriver: awslogs
             Options:

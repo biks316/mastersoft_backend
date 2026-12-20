@@ -27,3 +27,36 @@ describe("api server", () => {
     expect(res.status).toBe(404);
   });
 });
+
+describe("CORS", () => {
+  const origin = "http://localhost:3000";
+  const corsServer = createApiServer({ allowedOrigins: [origin] });
+  let corsUrl = "";
+  beforeAll(async () => {
+    await new Promise<void>((resolve) => corsServer.listen(0, "127.0.0.1", () => resolve()));
+    corsUrl = `http://127.0.0.1:${(corsServer.address() as AddressInfo).port}`;
+  });
+  afterAll(async () => {
+    await new Promise<void>((resolve) => corsServer.close(() => resolve()));
+  });
+
+  it("answers preflight from an allowed origin", async () => {
+    const res = await fetch(`${corsUrl}/projects/p1/discover/message`, {
+      method: "OPTIONS",
+      headers: { origin, "access-control-request-method": "POST" },
+    });
+    expect(res.status).toBe(204);
+    expect(res.headers.get("access-control-allow-origin")).toBe(origin);
+    expect(res.headers.get("access-control-allow-headers")).toContain("authorization");
+  });
+
+  it("adds the allow-origin header to responses for an allowed origin", async () => {
+    const res = await fetch(`${corsUrl}/health`, { headers: { origin } });
+    expect(res.headers.get("access-control-allow-origin")).toBe(origin);
+  });
+
+  it("does not allow other origins", async () => {
+    const res = await fetch(`${corsUrl}/health`, { headers: { origin: "https://evil.example" } });
+    expect(res.headers.get("access-control-allow-origin")).toBeNull();
+  });
+});

@@ -55,6 +55,11 @@ function required(env: NodeJS.ProcessEnv, name: string): string {
  * refuses to start without them instead of falling back to memory. Auth without an issuer is not an
  * error: every protected route then returns 401.
  */
+/** Comma-separated list from ALLOWED_ORIGINS. Blank entries are dropped. */
+export function parseOrigins(value: string | undefined): string[] {
+  return (value ?? "").split(",").map((o) => o.trim()).filter((o) => o.length > 0);
+}
+
 export function createProductionDependencies(env: NodeJS.ProcessEnv, log: LogSink): Dependencies {
   const tableName = required(env, "TABLE_NAME");
   const bucket = required(env, "BUCKET_NAME");
