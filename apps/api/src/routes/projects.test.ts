@@ -54,7 +54,7 @@ const canned: Record<string, unknown> = {
     consequences: ["Cold starts to watch"],
   },
   emit_plan: { files: [{ path: "src/app.ts", purpose: "Entry point" }], assumptions: [], todos: [] },
-  emit_files: { files: [{ path: "src/app.ts", content: "export {};" }] },
+  emit_file: { content: "export {};" },
   emit_diff_explanation: {
     summary: "Adds a queue.",
     changes: [{ resource: "Queue", action: "create", description: "New queue" }],
@@ -314,10 +314,10 @@ describe("project flow", () => {
     const t = await tokenFor("team-unsafe");
     await call("POST", "/projects/us-1/discover/message", t, { message: "hi" });
     await call("POST", "/projects/us-1/discover/finalize", t, {});
+    // The plan itself names an unsafe path, so the files job must refuse it before any file is written.
+    overrides = { emit_plan: { files: [{ path: "../../etc/passwd", purpose: "x" }], assumptions: [], todos: [] } };
     await call("POST", "/projects/us-1/generate/plan", t, {});
-    overrides = { emit_files: { files: [{ path: "../../etc/passwd", content: "x" }] } };
     const start = await call("POST", "/projects/us-1/generate/files", t, {});
-    // The worker runs the model call, so the override must still be active during the drain.
     await drainJobs();
     overrides = {};
     const job = await call("GET", `/projects/us-1/jobs/${start.body?.["jobId"] as string}`, t);

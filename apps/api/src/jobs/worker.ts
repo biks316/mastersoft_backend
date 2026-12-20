@@ -1,6 +1,7 @@
+import { z } from "zod";
 import { AnalyzeIncidentOutputSchema, GenerateFilesResultSchema } from "@architect/shared";
 import { LlmCallError, type LlmService } from "../agent/llm-service.js";
-import { GENERATE_FILES_V1 } from "../agent/prompts/generate.v1.js";
+import { GENERATE_FILE_V1 } from "../agent/prompts/generate.v1.js";
 import { OBSERVE_INCIDENT_V1 } from "../agent/prompts/observe.v1.js";
 import type { FileStore, JobRecord, ProjectStore } from "../store/types.js";
 import type { JobMessage } from "./queue.js";
@@ -13,7 +14,11 @@ export interface WorkerDeps {
   now?: () => string;
 }
 
-const KNOWN_JOB_ERRORS = new Set(["project_not_ready", "plan_missing", "unsafe_file_path", "input_missing"]);
+const KNOWN_JOB_ERRORS = new Set(["project_not_ready", "plan_missing", "plan_too_large", "unsafe_file_path", "input_missing"]);
+
+// Each file is one model call, so the number of files bounds the time and cost of a job.
+export const MAX_FILES_PER_JOB = 40;
+const SingleFileSchema = z.object({ content: z.string().min(1).max(60_000) });
 
 function errorCode(error: unknown): string {
   if (error instanceof LlmCallError) return error.code;
@@ -51,19 +56,26 @@ export async function processJob(message: JobMessage, deps: WorkerDeps): Promise
     let resultKey: string;
 
     if (job.kind === "generate.files") {
-      if (!project.plan) throw new Error("plan_missing");
-      const result = await deps.llm.callStructured({
-        schema: GenerateFilesResultSchema,
-        prompt: GENERATE_FILES_V1,
-        toolName: "emit_files",
-        toolDescription: "Return the full content of each planned file",
-        context: { ...context, plan: project.plan },
-        // Nova Micro (the stack model) rejects limits at or near 10,000. Stay well under it.
-        maxTokens: 8_000,
-        meta: { traceId: job.id, teamId: message.teamId, projectId: message.projectId, operation: job.kind },
-      });
-      const unsafe = result.files.find((f) => !SAFE_PATH.test(f.path));
-      if (unsafe) throw new Error("unsafe_file_path");
+      const plan = project.plan;
+      if (!plan) throw new Error("plan_missing");
+      if (plan.files.length > MAX_FILES_PER_JOB) throw new Error("plan_too_large");
+      const planPaths = plan.files.map((f) => f.path);
+      const files: Array<{ path: string; content: string }> = [];
+      for (const planned of plan.files) {
+        if (!SAFE_PATH.test(planned.path)) throw new Error("unsafe_file_path");
+        const single = await deps.llm.callStructured({
+          schema: SingleFileSchema,
+          prompt: GENERATE_FILE_V1,
+          toolName: "emit_file",
+          toolDescription: "Return the complete content of the one file",
+          context: { ...context, file: planned, plan: planPaths },
+          // Nova Micro (the stack model) rejects limits at or near 10,000. Stay well under it.
+          maxTokens: 8_000,
+          meta: { traceId: job.id, teamId: message.teamId, projectId: message.projectId, operation: job.kind },
+        });
+        files.push({ path: planned.path, content: single.content });
+      }
+      const result = GenerateFilesResultSchema.parse({ files });
       resultKey = resultKeyFor(message.teamId, message.projectId, job.id);
       await deps.files.put(resultKey, result);
     } else {

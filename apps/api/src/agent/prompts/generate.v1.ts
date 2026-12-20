@@ -11,12 +11,15 @@ export const GENERATE_PLAN_V1: PromptVersion = {
   ].join("\n"),
 };
 
-export const GENERATE_FILES_V1: PromptVersion = {
+// One call per file, so each file gets the whole output budget and none is left empty.
+export const GENERATE_FILE_V1: PromptVersion = {
   name: "generate.files",
-  version: 1,
+  version: 2,
   system: [
-    "Write the full content of each file in the approved plan in <data>.",
-    "Use only the paths in the plan. Do not add secrets, credentials or real account ids.",
+    "Write the complete content of the single file named in <data> under file.",
+    "The content must be the whole file, never empty and never a placeholder.",
+    "Follow the approved spec, ADRs and plan in <data>. Do not add files that are not in the plan.",
+    "Do not add secrets, credentials or real account ids.",
     "Read AWS config from environment variables, never from hard-coded values.",
   ].join("\n"),
 };

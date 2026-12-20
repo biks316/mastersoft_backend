@@ -88,7 +88,7 @@ export type GeneratePlanOutput = z.infer<typeof GeneratePlanOutputSchema>;
 // 6. generate/files: the start call returns a job, the job result holds the files.
 export const GenerateFilesStartOutputSchema = z.object({ jobId: id });
 export const GenerateFilesResultSchema = z.object({
-  files: z.array(z.object({ path: text(300), content: z.string().max(200_000) })).max(200),
+  files: z.array(z.object({ path: text(300), content: z.string().min(1).max(200_000) })).max(200),
 });
 export type GenerateFilesResult = z.infer<typeof GenerateFilesResultSchema>;
 
