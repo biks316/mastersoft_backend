@@ -121,6 +121,8 @@ Resources:
                 Resource:
                   - !Sub arn:aws:bedrock:*::foundation-model/amazon.nova-micro-v1:0
                   - !Sub arn:aws:bedrock:*:${AWS::AccountId}:inference-profile/us.amazon.nova-micro-v1:0
+                  - !Sub arn:aws:bedrock:*::foundation-model/amazon.nova-lite-v1:0
+                  - !Sub arn:aws:bedrock:*:${AWS::AccountId}:inference-profile/us.amazon.nova-lite-v1:0
               - Sid: ProjectTable
                 Effect: Allow
                 Action: [dynamodb:GetItem, dynamodb:PutItem]
@@ -442,9 +444,9 @@ Resources:
             # Bedrock SDK clients need an explicit region; this is the stack's region.
             - Name: AWS_REGION
               Value: !Ref AWS::Region
-            # Cheapest text model on Bedrock. Must match the model allowed in TaskRole.
+            # Nova Lite writes working code; Nova Micro returned prose instead of files. Must match TaskRole.
             - Name: BEDROCK_MODEL_ID
-              Value: amazon.nova-micro-v1:0
+              Value: amazon.nova-lite-v1:0
             - Name: TABLE_NAME
               Value: !Ref ProjectTable
             - Name: BUCKET_NAME
