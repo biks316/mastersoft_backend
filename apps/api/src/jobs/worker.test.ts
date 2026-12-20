@@ -41,6 +41,22 @@ describe("generate.files job", () => {
     ]);
   });
 
+  it("passes the files written so far to each later call and reports progress", async () => {
+    const { store, files } = await setup(3);
+    const calls: Array<{ written: Array<{ path: string }>; file: { path: string } }> = [];
+    const callStructured = vi.fn(async (args: { context: { written: Array<{ path: string }>; file: { path: string } } }) => {
+      calls.push({ written: args.context.written, file: args.context.file });
+      return { content: `// ${args.context.file.path}` };
+    });
+    await processJob(
+      { jobId: "j1", teamId: "t1", projectId: "p1" } as never,
+      { store, files, llm: { callStructured } as never, now: () => "now" },
+    );
+    expect(calls.map((c) => c.written.length)).toEqual([0, 1, 2]);
+    expect(calls[2]?.written.map((w) => w.path)).toEqual(["src/f0.ts", "src/f1.ts"]);
+    expect(await store.getJob("t1", "j1")).toMatchObject({ progress: { done: 3, total: 3 } });
+  });
+
   it("fails clearly when the plan has too many files, without calling the model", async () => {
     const { store, files } = await setup(MAX_FILES_PER_JOB + 1);
     const callStructured = vi.fn();

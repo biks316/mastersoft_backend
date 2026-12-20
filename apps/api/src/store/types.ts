@@ -43,6 +43,8 @@ export interface JobRecord {
   /** S3 key of the job's result. */
   resultKey?: string;
   error?: string;
+  /** Files written so far, for jobs that write many items. */
+  progress?: { done: number; total: number };
   createdAt: string;
   updatedAt: string;
 }

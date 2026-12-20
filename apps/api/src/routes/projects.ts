@@ -303,7 +303,12 @@ export function createProjectRoutes(deps: ProjectRouteDeps): Route[] {
         const projectId = ctx.params["projectId"] ?? "";
         const job = await deps.store.getJob(teamId, ctx.params["jobId"] ?? "");
         if (!job || job.projectId !== projectId) throw notFound("job_not_found");
-        const base = { id: job.id, kind: job.kind, status: job.status };
+        const base = {
+          id: job.id,
+          kind: job.kind,
+          status: job.status,
+          ...(job.progress ? { progress: job.progress } : {}),
+        };
         if (job.status === "failed") return { status: 200, body: { ...base, error: job.error ?? "job_failed" } };
         if (job.status !== "succeeded" || !job.resultKey) return { status: 200, body: base };
         const result = await deps.files.get(job.resultKey);

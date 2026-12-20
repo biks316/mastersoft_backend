@@ -19,6 +19,8 @@ const KNOWN_JOB_ERRORS = new Set(["project_not_ready", "plan_missing", "plan_too
 // Each file is one model call, so the number of files bounds the time and cost of a job.
 export const MAX_FILES_PER_JOB = 40;
 const SingleFileSchema = z.object({ content: z.string().min(1).max(60_000) });
+// Each earlier file is shown to later calls up to this many characters, to keep the prompt small.
+const WRITTEN_PREVIEW_CHARS = 4_000;
 
 function errorCode(error: unknown): string {
   if (error instanceof LlmCallError) return error.code;
@@ -61,20 +63,28 @@ export async function processJob(message: JobMessage, deps: WorkerDeps): Promise
       if (plan.files.length > MAX_FILES_PER_JOB) throw new Error("plan_too_large");
       const planPaths = plan.files.map((f) => f.path);
       const files: Array<{ path: string; content: string }> = [];
-      for (const planned of plan.files) {
+      for (const [index, planned] of plan.files.entries()) {
         if (!SAFE_PATH.test(planned.path)) throw new Error("unsafe_file_path");
+        await setJob({ progress: { done: index, total: plan.files.length } });
         const single = await deps.llm.callStructured({
           schema: SingleFileSchema,
           prompt: GENERATE_FILE_V1,
           toolName: "emit_file",
           toolDescription: "Return the complete content of the one file",
-          context: { ...context, file: planned, plan: planPaths },
+          // Files already written, so names, imports and exports stay consistent across files.
+          context: {
+            ...context,
+            file: planned,
+            plan: planPaths,
+            written: files.map((f) => ({ path: f.path, content: f.content.slice(0, WRITTEN_PREVIEW_CHARS) })),
+          },
           // Nova Micro (the stack model) rejects limits at or near 10,000. Stay well under it.
           maxTokens: 8_000,
           meta: { traceId: job.id, teamId: message.teamId, projectId: message.projectId, operation: job.kind },
         });
         files.push({ path: planned.path, content: single.content });
       }
+      await setJob({ progress: { done: plan.files.length, total: plan.files.length } });
       const result = GenerateFilesResultSchema.parse({ files });
       resultKey = resultKeyFor(message.teamId, message.projectId, job.id);
       await deps.files.put(resultKey, result);
