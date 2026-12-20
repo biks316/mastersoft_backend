@@ -10,7 +10,8 @@
     "start": "node dist/server.js"
   },
   "dependencies": {
-    "@architect/shared": "*"
+    "@architect/shared": "*",
+    "@aws-sdk/client-bedrock-runtime": "^3.1194.0"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
