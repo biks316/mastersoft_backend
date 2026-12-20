@@ -94,6 +94,24 @@ function summarizeIssues(error: z.ZodError): string {
     .join("; ");
 }
 
+// Error details for logs: exception name, HTTP status if the SDK reports one, and a short message.
+// Provider messages describe the request problem; they do not echo the prompt.
+const MAX_ERROR_MESSAGE_CHARS = 200;
+
+export function describeModelError(cause: unknown): {
+  errorName: string;
+  httpStatusCode?: number;
+  errorMessage: string;
+} {
+  const err = cause as { name?: unknown; message?: unknown; $metadata?: { httpStatusCode?: unknown } };
+  const status = err?.$metadata?.httpStatusCode;
+  return {
+    errorName: typeof err?.name === "string" ? err.name : "unknown",
+    ...(typeof status === "number" ? { httpStatusCode: status } : {}),
+    errorMessage: (typeof err?.message === "string" ? err.message : String(cause)).slice(0, MAX_ERROR_MESSAGE_CHARS),
+  };
+}
+
 export function createLlmService(deps: LlmServiceDeps): LlmService {
   const log: LogSink = deps.log ?? ((entry) => console.log(JSON.stringify(entry)));
   const now = deps.now ?? Date.now;
@@ -139,6 +157,7 @@ export function createLlmService(deps: LlmServiceDeps): LlmService {
             latencyMs: now() - started,
             outcome: attempt < maxAttempts ? "retry" : "error",
             errorCode: "model_error",
+            ...describeModelError(cause),
           });
           continue;
         }
