@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Authenticator, Principal } from "./auth.js";
 import { ApiError } from "./errors.js";
+import { LlmCallError } from "../agent/llm-service.js";
 
 export interface RouteContext {
   principal: Principal | null;
@@ -76,6 +77,48 @@ async function readBody(req: IncomingMessage, limit: number): Promise<unknown> {
   } catch {
     throw new ApiError(400, "invalid_json", "invalid_json");
   }
+}
+
+interface Failure {
+  status: number;
+  error: string;
+  message: string;
+  details?: unknown;
+  /** Whether to write an http_error line. Expected API errors are not logged here. */
+  logged: boolean;
+  errorName?: string;
+  issues?: string | undefined;
+}
+
+const LLM_FAILURE_MESSAGES: Record<string, string> = {
+  schema_invalid:
+    "The AI model's answer did not match the expected format. Try again. If it keeps failing, shorten the input or pick another option.",
+  model_error: "The AI model could not answer. Try again in a moment.",
+};
+
+/** Maps any thrown value to an HTTP status, a stable code and a message the UI can show. */
+function toFailure(error: unknown): Failure {
+  if (error instanceof ApiError) {
+    return { status: error.status, error: error.code, message: error.message, details: error.details, logged: false };
+  }
+  if (error instanceof LlmCallError) {
+    return {
+      status: 502,
+      error: `llm_${error.code}`,
+      message: LLM_FAILURE_MESSAGES[error.code] ?? "The AI model could not answer. Try again in a moment.",
+      details: { operation: error.operation, ...(error.issues ? { issues: error.issues } : {}) },
+      logged: true,
+      errorName: error.name,
+      issues: error.issues,
+    };
+  }
+  return {
+    status: 500,
+    error: "internal",
+    message: "Unexpected server error. Quote the traceId when you report it.",
+    logged: true,
+    errorName: (error as Error)?.name ?? "unknown",
+  };
 }
 
 function send(res: ServerResponse, status: number, body: unknown): void {
@@ -153,14 +196,18 @@ export function createRequestHandler(deps: AppDeps) {
       status = result.status;
       send(res, status, result.body);
     } catch (error) {
-      if (error instanceof ApiError) {
-        status = error.status;
-        send(res, status, { error: error.code, ...(error.details !== undefined ? { details: error.details } : {}) });
-      } else {
-        status = 500;
-        log({ event: "http_error", traceId, route: routeLabel, errorName: (error as Error)?.name ?? "unknown" });
-        send(res, 500, { error: "internal" });
+      // Every error response has { error, message, traceId }. The message is safe to show in the UI.
+      const failure = toFailure(error);
+      status = failure.status;
+      if (failure.logged) {
+        log({ event: "http_error", traceId, route: routeLabel, errorName: failure.errorName, errorCode: failure.error, issues: failure.issues });
       }
+      send(res, status, {
+        error: failure.error,
+        message: failure.message,
+        traceId,
+        ...(failure.details !== undefined ? { details: failure.details } : {}),
+      });
     } finally {
       // Metadata only. Bodies, query strings and tokens are never logged.
       log({

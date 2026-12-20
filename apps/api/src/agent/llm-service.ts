@@ -7,13 +7,17 @@ import { z } from "zod";
 export type LlmErrorCode = "schema_invalid" | "model_error";
 
 export class LlmCallError extends Error {
+  /** Paths and codes of the failed validation, e.g. "consequences.0: too_big". Never values. */
+  readonly issues: string | undefined;
+
   constructor(
     readonly code: LlmErrorCode,
     readonly operation: string,
-    options?: { cause?: unknown },
+    options?: { cause?: unknown; issues?: string | undefined },
   ) {
     super(`LLM call ${operation} failed: ${code}`, options);
     this.name = "LlmCallError";
+    this.issues = options?.issues;
   }
 }
 
@@ -184,11 +188,15 @@ export function createLlmService(deps: LlmServiceDeps): LlmService {
           outputTokens: response.outputTokens,
           outcome: attempt < maxAttempts ? "retry" : "error",
           errorCode: "schema_invalid",
+          issues: summarizeIssues(parsed.error),
         });
       }
 
       const code: LlmErrorCode = lastCause instanceof z.ZodError ? "schema_invalid" : "model_error";
-      throw new LlmCallError(code, meta.operation, { cause: lastCause });
+      throw new LlmCallError(code, meta.operation, {
+        cause: lastCause,
+        issues: lastCause instanceof z.ZodError ? summarizeIssues(lastCause) : undefined,
+      });
     },
   };
 }
