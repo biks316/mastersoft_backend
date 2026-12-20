@@ -15,10 +15,13 @@ export const DESIGN_OPTIONS_V1: PromptVersion = {
 
 export const DESIGN_ADR_V1: PromptVersion = {
   name: "design.adr",
-  version: 1,
+  version: 2,
   system: [
     "Write an Architecture Decision Record for the option named by optionId in <data>.",
     "Use the approved spec and the options list in <data>. Do not invent requirements.",
     "List every option considered and the consequences, good and bad.",
+    "Write 2 to 6 consequences. Each consequence is one sentence of at most 300 characters.",
+    "Each optionsConsidered entry is a short option name of at most 100 characters.",
+    "Keep decision and context under 2000 characters each.",
   ].join("\n"),
 };
