@@ -24,6 +24,22 @@ Parameters:
   ContainerPort:
     Type: Number
     Default: 8080
+  AuthIssuer:
+    Type: String
+    Default: ""
+    Description: JWT issuer, e.g. https://cognito-idp.<region>.amazonaws.com/<user-pool-id>. Empty means every protected route returns 401.
+  AuthAudience:
+    Type: String
+    Default: ""
+    Description: Expected JWT audience (app client id).
+  AuthJwksUrl:
+    Type: String
+    Default: ""
+    Description: JWKS URL of the issuer, e.g. <issuer>/.well-known/jwks.json.
+  AuthTeamClaim:
+    Type: String
+    Default: custom:team_id
+    Description: Token claim that holds the team id.
   ImageTag:
     Type: String
     Description: Commit SHA tag of the API image in ECR (tags are immutable, so :latest does not exist). Pass the tag the deploy workflow last shipped.
@@ -101,6 +117,18 @@ Resources:
                 Resource:
                   - !Sub arn:aws:bedrock:*::foundation-model/amazon.nova-micro-v1:0
                   - !Sub arn:aws:bedrock:*:${AWS::AccountId}:inference-profile/us.amazon.nova-micro-v1:0
+              - Sid: ProjectTable
+                Effect: Allow
+                Action: [dynamodb:GetItem, dynamodb:PutItem]
+                Resource: !GetAtt ProjectTable.Arn
+              - Sid: ArtifactObjects
+                Effect: Allow
+                Action: [s3:GetObject, s3:PutObject]
+                Resource: !Sub ${ArtifactBucket.Arn}/*
+              - Sid: JobQueue
+                Effect: Allow
+                Action: [sqs:SendMessage, sqs:ReceiveMessage, sqs:DeleteMessage, sqs:GetQueueAttributes]
+                Resource: !GetAtt JobQueue.Arn
 
   GitHubOidcProvider:
     Type: AWS::IAM::OIDCProvider
@@ -290,6 +318,59 @@ Resources:
         - Type: forward
           TargetGroupArn: !Ref TargetGroup
 
+  # ---------- Project data, artifacts and job queue ----------
+  ProjectTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub architect-projects-${Environment}
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: pk, AttributeType: S }
+        - { AttributeName: sk, AttributeType: S }
+      KeySchema:
+        - { AttributeName: pk, KeyType: HASH }
+        - { AttributeName: sk, KeyType: RANGE }
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      SSESpecification:
+        SSEEnabled: true
+
+  ArtifactBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub architect-artifacts-${Environment}-${AWS::AccountId}
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 }
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      VersioningConfiguration:
+        Status: Enabled
+
+  JobDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub architect-jobs-dlq-${Environment}
+      MessageRetentionPeriod: 1209600
+
+  JobQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub architect-jobs-${Environment}
+      # Longer than one model call, so a job is not redelivered while it is still running.
+      VisibilityTimeout: 900
+      MessageRetentionPeriod: 345600
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt JobDeadLetterQueue.Arn
+        maxReceiveCount: 5
+
   # ---------- Service ----------
   TaskDefinition:
     Type: AWS::ECS::TaskDefinition
@@ -323,6 +404,20 @@ Resources:
             # Cheapest text model on Bedrock. Must match the model allowed in TaskRole.
             - Name: BEDROCK_MODEL_ID
               Value: amazon.nova-micro-v1:0
+            - Name: TABLE_NAME
+              Value: !Ref ProjectTable
+            - Name: BUCKET_NAME
+              Value: !Ref ArtifactBucket
+            - Name: QUEUE_URL
+              Value: !Ref JobQueue
+            - Name: AUTH_ISSUER
+              Value: !Ref AuthIssuer
+            - Name: AUTH_AUDIENCE
+              Value: !Ref AuthAudience
+            - Name: AUTH_JWKS_URL
+              Value: !Ref AuthJwksUrl
+            - Name: AUTH_TEAM_CLAIM
+              Value: !Ref AuthTeamClaim
           LogConfiguration:
             LogDriver: awslogs
             Options:
