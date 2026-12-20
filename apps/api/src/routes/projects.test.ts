@@ -384,3 +384,56 @@ describe("routing", () => {
     expect((await call("GET", "/projects/p1/discover/message", t)).status).toBe(405);
   });
 });
+
+describe("saving an edited generated file", () => {
+  async function finishedJob(team: string, pid: string): Promise<{ token: string; jobId: string }> {
+    const token = await tokenFor(team);
+    await call("POST", `/projects/${pid}/discover/message`, token, { message: "An orders API" });
+    await call("POST", `/projects/${pid}/discover/finalize`, token, {});
+    await call("POST", `/projects/${pid}/design/options`, token, {});
+    await call("POST", `/projects/${pid}/design/adr`, token, { optionId: "serverless" });
+    await call("POST", `/projects/${pid}/generate/plan`, token, {});
+    const start = await call("POST", `/projects/${pid}/generate/files`, token, {});
+    const jobId = start.body?.["jobId"] as string;
+    await drainJobs();
+    return { token, jobId };
+  }
+
+  it("replaces the content of a file in the job's result", async () => {
+    const { token, jobId } = await finishedJob("team-save", "save-1");
+    const saved = await call("POST", `/projects/save-1/jobs/${jobId}/files`, token, {
+      path: "src/app.ts",
+      content: "export const edited = true;",
+    });
+    expect(saved.status).toBe(200);
+    expect(saved.body).toMatchObject({ path: "src/app.ts" });
+
+    const job = await call("GET", `/projects/save-1/jobs/${jobId}`, token);
+    expect(job.body).toMatchObject({
+      result: { files: [{ path: "src/app.ts", content: "export const edited = true;" }] },
+    });
+  });
+
+  it("refuses a path that is not in the job's result", async () => {
+    const { token, jobId } = await finishedJob("team-save-2", "save-2");
+    const res = await call("POST", `/projects/save-2/jobs/${jobId}/files`, token, {
+      path: "src/new-file.ts",
+      content: "export {};",
+    });
+    expect(res.status).toBe(404);
+    expect(res.body).toMatchObject({ error: "file_not_found" });
+  });
+
+  it("refuses empty content and another team's job", async () => {
+    const { token, jobId } = await finishedJob("team-save-3", "save-3");
+    const empty = await call("POST", `/projects/save-3/jobs/${jobId}/files`, token, { path: "src/app.ts", content: "" });
+    expect(empty.status).toBe(400);
+
+    const other = await tokenFor("team-save-intruder");
+    const leak = await call("POST", `/projects/save-3/jobs/${jobId}/files`, other, {
+      path: "src/app.ts",
+      content: "export {};",
+    });
+    expect(leak.status).toBe(404);
+  });
+});

@@ -42,6 +42,11 @@ const MAX_HISTORY_TURNS = 40;
 export const MAX_DISCOVERY_ROUNDS = 5;
 const ObserveSuggestionsInputSchema = z.object({ metrics: z.string().max(MAX_LARGE_TEXT).optional() });
 
+const SaveGeneratedFileSchema = z.object({
+  path: z.string().min(1).max(300),
+  content: z.string().min(1).max(200_000),
+});
+
 function parse<S extends z.ZodType>(schema: S, body: unknown): z.output<S> {
   const result = schema.safeParse(body);
   if (!result.success) {
@@ -313,6 +318,29 @@ export function createProjectRoutes(deps: ProjectRouteDeps): Route[] {
         if (job.status !== "succeeded" || !job.resultKey) return { status: 200, body: base };
         const result = await deps.files.get(job.resultKey);
         return { status: 200, body: { ...base, result } };
+      },
+    },
+
+    // 7b. save an edited generated file. Only files already in the job's result can change.
+    {
+      method: "POST",
+      path: "/projects/:projectId/jobs/:jobId/files",
+      auth: true,
+      handler: async (ctx) => {
+        const { teamId } = principalOf(ctx);
+        const projectId = ctx.params["projectId"] ?? "";
+        const input = parse(SaveGeneratedFileSchema, ctx.body);
+        const job = await deps.store.getJob(teamId, ctx.params["jobId"] ?? "");
+        if (!job || job.projectId !== projectId) throw notFound("job_not_found");
+        if (job.kind !== "generate.files" || job.status !== "succeeded" || !job.resultKey) {
+          throw badRequest("job_not_editable");
+        }
+        const result = (await deps.files.get(job.resultKey)) as { files: Array<{ path: string; content: string }> } | null;
+        const target = result?.files.find((f) => f.path === input.path);
+        if (!result || !target) throw notFound("file_not_found");
+        target.content = input.content;
+        await deps.files.put(job.resultKey, result);
+        return { status: 200, body: { path: input.path, bytes: Buffer.byteLength(input.content, "utf8") } };
       },
     },
 
