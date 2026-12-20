@@ -25,6 +25,8 @@ jobs:
 
       - run: npm ci
 
+      - run: npm run build --workspace @architect/shared
+
       - run: npm run typecheck
 
       - run: npm test

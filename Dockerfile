@@ -9,15 +9,22 @@ COPY apps/api/package.json apps/api/
 RUN npm ci --workspace @architect/api --workspace @architect/shared --include-workspace-root=false --ignore-scripts
 COPY packages/shared packages/shared
 COPY apps/api apps/api
-RUN npm run build --workspace @architect/api
+# The API imports @architect/shared at runtime, so shared must be compiled first.
+RUN npm run build --workspace @architect/shared && npm run build --workspace @architect/api
 
 FROM node:22-alpine AS runtime
 ENV NODE_ENV=production \
     PORT=8080
-WORKDIR /app
-# The API has no runtime dependencies yet, so only the compiled output is shipped.
-COPY --from=build /repo/apps/api/dist ./dist
-COPY --from=build /repo/apps/api/package.json ./package.json
+WORKDIR /repo
+COPY --from=build /repo/package.json /repo/package-lock.json ./
+COPY --from=build /repo/packages/shared/package.json packages/shared/
+COPY --from=build /repo/packages/shared/dist packages/shared/dist
+COPY --from=build /repo/apps/api/package.json apps/api/
+COPY --from=build /repo/apps/api/dist apps/api/dist
+# Runtime dependencies only (zod, Bedrock SDK). Dev tools stay out of the image.
+RUN npm ci --omit=dev --workspace @architect/api --workspace @architect/shared --include-workspace-root=false --ignore-scripts \
+    && npm cache clean --force
+WORKDIR /repo/apps/api
 USER node
 EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
