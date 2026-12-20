@@ -143,6 +143,8 @@ export function createLlmService(deps: LlmServiceDeps): LlmService {
           teamId: meta.teamId,
           projectId: meta.projectId,
           attempt,
+          // Requested output limit, so a limit error in the logs can be matched to the code that sent it.
+          maxTokens: args.maxTokens ?? null,
         };
         let response: ModelResponse;
         try {

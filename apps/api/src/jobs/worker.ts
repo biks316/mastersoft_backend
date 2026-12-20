@@ -58,8 +58,8 @@ export async function processJob(message: JobMessage, deps: WorkerDeps): Promise
         toolName: "emit_files",
         toolDescription: "Return the full content of each planned file",
         context: { ...context, plan: project.plan },
-        // Nova Micro (the stack model) allows at most 10,000 output tokens per call.
-        maxTokens: 10_000,
+        // Nova Micro (the stack model) rejects limits at or near 10,000. Stay well under it.
+        maxTokens: 8_000,
         meta: { traceId: job.id, teamId: message.teamId, projectId: message.projectId, operation: job.kind },
       });
       const unsafe = result.files.find((f) => !SAFE_PATH.test(f.path));
