@@ -24,6 +24,9 @@ Parameters:
   ContainerPort:
     Type: Number
     Default: 8080
+  ImageTag:
+    Type: String
+    Description: Commit SHA tag of the API image in ECR (tags are immutable, so :latest does not exist). Pass the tag the deploy workflow last shipped.
   DesiredCount:
     Type: Number
     Default: 0
@@ -72,7 +75,8 @@ Resources:
       ManagedPolicyArns:
         - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
 
-  # The API has no AWS permissions yet. Grant only what each feature needs, later.
+  # Runtime identity of the API container. The SDK picks up these credentials automatically
+  # (container credentials endpoint), so the app needs no access keys.
   TaskRole:
     Type: AWS::IAM::Role
     Properties:
@@ -82,6 +86,21 @@ Resources:
           - Effect: Allow
             Principal: { Service: ecs-tasks.amazonaws.com }
             Action: sts:AssumeRole
+      Policies:
+        - PolicyName: bedrock-invoke
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              # Model invocation only (no model management). Limited to the cheap model below,
+              # direct or through an inference profile. Add ARNs here to allow other models.
+              - Sid: BedrockInvokeCheapModel
+                Effect: Allow
+                Action:
+                  - bedrock:InvokeModel
+                  - bedrock:InvokeModelWithResponseStream
+                Resource:
+                  - !Sub arn:aws:bedrock:*::foundation-model/amazon.nova-micro-v1:0
+                  - !Sub arn:aws:bedrock:*:${AWS::AccountId}:inference-profile/us.amazon.nova-micro-v1:0
 
   GitHubOidcProvider:
     Type: AWS::IAM::OIDCProvider
@@ -287,8 +306,8 @@ Resources:
         OperatingSystemFamily: LINUX
       ContainerDefinitions:
         - Name: api
-          # Replaced by the deploy workflow on every release.
-          Image: !Sub ${EcrRepo.RepositoryUri}:latest
+          # Replaced by the deploy workflow on every release. Set via the ImageTag parameter here.
+          Image: !Sub ${EcrRepo.RepositoryUri}:${ImageTag}
           Essential: true
           PortMappings:
             - ContainerPort: !Ref ContainerPort
@@ -298,6 +317,12 @@ Resources:
               Value: production
             - Name: PORT
               Value: !Ref ContainerPort
+            # Bedrock SDK clients need an explicit region; this is the stack's region.
+            - Name: AWS_REGION
+              Value: !Ref AWS::Region
+            # Cheapest text model on Bedrock. Must match the model allowed in TaskRole.
+            - Name: BEDROCK_MODEL_ID
+              Value: amazon.nova-micro-v1:0
           LogConfiguration:
             LogDriver: awslogs
             Options:
