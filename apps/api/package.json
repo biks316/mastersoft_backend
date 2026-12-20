@@ -11,7 +11,12 @@
   },
   "dependencies": {
     "@architect/shared": "*",
-    "@aws-sdk/client-bedrock-runtime": "^3.1194.0"
+    "@aws-sdk/client-bedrock-runtime": "^3.1194.0",
+    "@aws-sdk/client-dynamodb": "^3.1194.0",
+    "@aws-sdk/client-s3": "^3.1194.0",
+    "@aws-sdk/client-sqs": "^3.1194.0",
+    "@aws-sdk/lib-dynamodb": "^3.1194.0",
+    "jose": "^6.3.1"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

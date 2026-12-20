@@ -23,6 +23,8 @@ export interface ModelRequest {
   toolName: string;
   toolDescription: string;
   jsonSchema: Record<string, unknown>;
+  /** Overrides the adapter default when a call needs more output, e.g. generated files. */
+  maxTokens?: number | undefined;
 }
 
 export interface ModelResponse {
@@ -64,6 +66,7 @@ export interface CallStructuredArgs<S extends z.ZodType> {
   context: Record<string, unknown>;
   toolName: string;
   toolDescription: string;
+  maxTokens?: number | undefined;
   meta: CallMeta;
 }
 
@@ -127,6 +130,7 @@ export function createLlmService(deps: LlmServiceDeps): LlmService {
             toolName: args.toolName,
             toolDescription: args.toolDescription,
             jsonSchema,
+            maxTokens: args.maxTokens,
           });
         } catch (cause) {
           lastCause = cause;

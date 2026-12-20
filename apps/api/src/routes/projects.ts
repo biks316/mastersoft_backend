@@ -1,0 +1,370 @@
+import { randomUUID } from "node:crypto";
+import { z } from "zod";
+import {
+  AnalyzeIncidentInputSchema,
+  AnalyzeIncidentOutputSchema,
+  DesignAdrInputSchema,
+  DesignAdrOutputSchema,
+  DesignOptionsOutputSchema,
+  DiscoverFinalizeOutputSchema,
+  DiscoverMessageInputSchema,
+  DiscoverMessageOutputSchema,
+  ExplainDiffInputSchema,
+  ExplainDiffOutputSchema,
+  GenerateFilesStartOutputSchema,
+  GeneratePlanOutputSchema,
+  MAX_LARGE_TEXT,
+  ObserveSuggestionsOutputSchema,
+} from "@architect/shared";
+import type { LlmService } from "../agent/llm-service.js";
+import { DESIGN_ADR_V1, DESIGN_OPTIONS_V1 } from "../agent/prompts/design.v1.js";
+import { DEPLOY_EXPLAIN_DIFF_V1 } from "../agent/prompts/deploy.v1.js";
+import { GENERATE_PLAN_V1 } from "../agent/prompts/generate.v1.js";
+import { OBSERVE_INCIDENT_V1, OBSERVE_SUGGESTIONS_V1 } from "../agent/prompts/observe.v1.js";
+import { DISCOVER_FINALIZE_V1, DISCOVER_MESSAGE_V1 } from "../agent/prompts/discover.v1.js";
+import type { Route, RouteContext, RouteResult } from "../http/app.js";
+import { ApiError, badRequest, notFound } from "../http/errors.js";
+import type { JobQueue } from "../jobs/queue.js";
+import type { FileStore, JobRecord, ProjectRecord, ProjectStore, StoredAdr } from "../store/types.js";
+import type { Principal } from "../http/auth.js";
+
+export interface ProjectRouteDeps {
+  store: ProjectStore;
+  files: FileStore;
+  queue: JobQueue;
+  llm: LlmService;
+  now?: () => string;
+  newId?: () => string;
+}
+
+const MAX_HISTORY_TURNS = 40;
+const ObserveSuggestionsInputSchema = z.object({ metrics: z.string().max(MAX_LARGE_TEXT).optional() });
+
+function parse<S extends z.ZodType>(schema: S, body: unknown): z.output<S> {
+  const result = schema.safeParse(body);
+  if (!result.success) {
+    throw badRequest(
+      "invalid_body",
+      result.error.issues.map((i) => ({ path: i.path.join("."), message: i.message })),
+    );
+  }
+  return result.data;
+}
+
+function principalOf(ctx: RouteContext): Principal {
+  if (!ctx.principal) throw new ApiError(401, "unauthorized");
+  return ctx.principal;
+}
+
+/** Looks up the project inside the caller's team. Another team's project is reported as not found. */
+async function loadProject(deps: ProjectRouteDeps, teamId: string, projectId: string): Promise<ProjectRecord> {
+  const project = await deps.store.getProject(teamId, projectId);
+  if (!project) throw notFound("project_not_found");
+  return project;
+}
+
+function requireSpec(project: ProjectRecord): NonNullable<ProjectRecord["spec"]> {
+  if (!project.spec) throw new ApiError(409, "spec_not_finalized");
+  return project.spec;
+}
+
+function emptyProject(id: string, teamId: string, now: string): ProjectRecord {
+  return {
+    id,
+    teamId,
+    name: "Untitled project",
+    discovery: { history: [], specDraft: {}, isComplete: false },
+    adrs: [],
+    updatedAt: now,
+  };
+}
+
+export function createProjectRoutes(deps: ProjectRouteDeps): Route[] {
+  const now = deps.now ?? (() => new Date().toISOString());
+  const newId = deps.newId ?? (() => randomUUID());
+  const llmMeta = (ctx: RouteContext, teamId: string, projectId: string, operation: string) => ({
+    traceId: ctx.traceId,
+    teamId,
+    projectId,
+    operation,
+  });
+
+  /** Creates a job, stores its input, and queues it. The caller gets the job id right away. */
+  async function startJob(
+    kind: JobRecord["kind"],
+    teamId: string,
+    projectId: string,
+    input?: unknown,
+  ): Promise<RouteResult> {
+    const jobId = newId();
+    const inputKey = input === undefined ? undefined : `teams/${teamId}/projects/${projectId}/jobs/${jobId}/input.json`;
+    if (inputKey !== undefined) await deps.files.put(inputKey, input);
+    const stamp = now();
+    const job: JobRecord = {
+      id: jobId,
+      teamId,
+      projectId,
+      kind,
+      status: "queued",
+      ...(inputKey !== undefined ? { inputKey } : {}),
+      createdAt: stamp,
+      updatedAt: stamp,
+    };
+    await deps.store.putJob(job);
+    await deps.queue.send({ jobId, teamId, projectId, kind });
+    return { status: 202, body: GenerateFilesStartOutputSchema.parse({ jobId }) };
+  }
+
+  return [
+    // 1. discover/message
+    {
+      method: "POST",
+      path: "/projects/:projectId/discover/message",
+      auth: true,
+      llm: true,
+      handler: async (ctx) => {
+        const { teamId } = principalOf(ctx);
+        const projectId = ctx.params["projectId"] ?? "";
+        const input = parse(DiscoverMessageInputSchema, ctx.body);
+        const project = (await deps.store.getProject(teamId, projectId)) ?? emptyProject(projectId, teamId, now());
+        if (project.spec) throw new ApiError(409, "spec_already_finalized");
+
+        const reply = await deps.llm.callStructured({
+          schema: DiscoverMessageOutputSchema,
+          prompt: DISCOVER_MESSAGE_V1,
+          toolName: "reply_to_user",
+          toolDescription: "Reply to the user, ask questions, and update the spec draft",
+          context: {
+            history: project.discovery.history.slice(-MAX_HISTORY_TURNS),
+            specDraft: project.discovery.specDraft,
+            message: input.message,
+          },
+          meta: llmMeta(ctx, teamId, projectId, "discover.message"),
+        });
+
+        project.discovery.history.push({ role: "user", text: input.message }, { role: "assistant", text: reply.reply });
+        project.discovery.history = project.discovery.history.slice(-MAX_HISTORY_TURNS);
+        project.discovery.specDraft = { ...project.discovery.specDraft, ...reply.specDraft };
+        project.discovery.isComplete = reply.isComplete;
+        if (reply.specDraft.name) project.name = reply.specDraft.name;
+        project.updatedAt = now();
+        await deps.store.putProject(project);
+        return { status: 200, body: reply };
+      },
+    },
+
+    // 2. discover/finalize
+    {
+      method: "POST",
+      path: "/projects/:projectId/discover/finalize",
+      auth: true,
+      llm: true,
+      handler: async (ctx) => {
+        const { teamId } = principalOf(ctx);
+        const projectId = ctx.params["projectId"] ?? "";
+        const project = await loadProject(deps, teamId, projectId);
+        if (project.spec) throw new ApiError(409, "spec_already_finalized");
+        if (!project.discovery.isComplete) throw new ApiError(409, "discovery_incomplete");
+
+        const spec = await deps.llm.callStructured({
+          schema: DiscoverFinalizeOutputSchema,
+          prompt: DISCOVER_FINALIZE_V1,
+          toolName: "emit_spec",
+          toolDescription: "Return the final project spec",
+          context: { history: project.discovery.history, specDraft: project.discovery.specDraft },
+          meta: llmMeta(ctx, teamId, projectId, "discover.finalize"),
+        });
+        project.spec = spec;
+        project.name = spec.name;
+        project.updatedAt = now();
+        await deps.store.putProject(project);
+        return { status: 200, body: spec };
+      },
+    },
+
+    // 3. design/options
+    {
+      method: "POST",
+      path: "/projects/:projectId/design/options",
+      auth: true,
+      llm: true,
+      handler: async (ctx) => {
+        const { teamId } = principalOf(ctx);
+        const projectId = ctx.params["projectId"] ?? "";
+        const project = await loadProject(deps, teamId, projectId);
+        const spec = requireSpec(project);
+
+        const options = await deps.llm.callStructured({
+          schema: DesignOptionsOutputSchema,
+          prompt: DESIGN_OPTIONS_V1,
+          toolName: "emit_options",
+          toolDescription: "Return architecture options with a recommendation",
+          context: { spec, adrs: project.adrs },
+          meta: llmMeta(ctx, teamId, projectId, "design.options"),
+        });
+        project.options = options;
+        project.updatedAt = now();
+        await deps.store.putProject(project);
+        return { status: 200, body: options };
+      },
+    },
+
+    // 4. design/adr
+    {
+      method: "POST",
+      path: "/projects/:projectId/design/adr",
+      auth: true,
+      llm: true,
+      handler: async (ctx) => {
+        const { teamId } = principalOf(ctx);
+        const projectId = ctx.params["projectId"] ?? "";
+        const input = parse(DesignAdrInputSchema, ctx.body);
+        const project = await loadProject(deps, teamId, projectId);
+        const spec = requireSpec(project);
+        if (!project.options) throw new ApiError(409, "options_missing");
+        const option = project.options.options.find((o) => o.id === input.optionId);
+        if (!option) throw badRequest("unknown_option");
+
+        const adr = await deps.llm.callStructured({
+          schema: DesignAdrOutputSchema,
+          prompt: DESIGN_ADR_V1,
+          toolName: "emit_adr",
+          toolDescription: "Return an Architecture Decision Record",
+          context: { spec, option, optionsConsidered: project.options.options.map((o) => o.name) },
+          meta: llmMeta(ctx, teamId, projectId, "design.adr"),
+        });
+        const stored: StoredAdr = { ...adr, id: `adr-${project.adrs.length + 1}`, optionId: option.id };
+        project.adrs.push(stored);
+        project.updatedAt = now();
+        await deps.store.putProject(project);
+        return { status: 200, body: stored };
+      },
+    },
+
+    // 5. generate/plan
+    {
+      method: "POST",
+      path: "/projects/:projectId/generate/plan",
+      auth: true,
+      llm: true,
+      handler: async (ctx) => {
+        const { teamId } = principalOf(ctx);
+        const projectId = ctx.params["projectId"] ?? "";
+        const project = await loadProject(deps, teamId, projectId);
+        const spec = requireSpec(project);
+
+        const plan = await deps.llm.callStructured({
+          schema: GeneratePlanOutputSchema,
+          prompt: GENERATE_PLAN_V1,
+          toolName: "emit_plan",
+          toolDescription: "Return the file plan",
+          context: { spec, adrs: project.adrs, recommended: project.options?.recommendedId ?? null },
+          meta: llmMeta(ctx, teamId, projectId, "generate.plan"),
+        });
+        project.plan = plan;
+        project.updatedAt = now();
+        await deps.store.putProject(project);
+        return { status: 200, body: plan };
+      },
+    },
+
+    // 6. generate/files (background job)
+    {
+      method: "POST",
+      path: "/projects/:projectId/generate/files",
+      auth: true,
+      handler: async (ctx) => {
+        const { teamId } = principalOf(ctx);
+        const projectId = ctx.params["projectId"] ?? "";
+        const project = await loadProject(deps, teamId, projectId);
+        requireSpec(project);
+        if (!project.plan) throw new ApiError(409, "plan_missing");
+        return startJob("generate.files", teamId, projectId);
+      },
+    },
+
+    // 7. job status (for endpoints 6 and 8)
+    {
+      method: "GET",
+      path: "/projects/:projectId/jobs/:jobId",
+      auth: true,
+      handler: async (ctx) => {
+        const { teamId } = principalOf(ctx);
+        const projectId = ctx.params["projectId"] ?? "";
+        const job = await deps.store.getJob(teamId, ctx.params["jobId"] ?? "");
+        if (!job || job.projectId !== projectId) throw notFound("job_not_found");
+        const base = { id: job.id, kind: job.kind, status: job.status };
+        if (job.status === "failed") return { status: 200, body: { ...base, error: job.error ?? "job_failed" } };
+        if (job.status !== "succeeded" || !job.resultKey) return { status: 200, body: base };
+        const result = await deps.files.get(job.resultKey);
+        return { status: 200, body: { ...base, result } };
+      },
+    },
+
+    // 8. deploy/explain-diff
+    {
+      method: "POST",
+      path: "/projects/:projectId/deploy/explain-diff",
+      auth: true,
+      llm: true,
+      handler: async (ctx) => {
+        const { teamId } = principalOf(ctx);
+        const projectId = ctx.params["projectId"] ?? "";
+        const input = parse(ExplainDiffInputSchema, ctx.body);
+        // The project is optional here: the diff can be explained without a finalized spec.
+        const project = await deps.store.getProject(teamId, projectId);
+
+        const explanation = await deps.llm.callStructured({
+          schema: ExplainDiffOutputSchema,
+          prompt: DEPLOY_EXPLAIN_DIFF_V1,
+          toolName: "emit_diff_explanation",
+          toolDescription: "Explain the CDK diff for the approver",
+          context: { spec: project?.spec ?? null, adrs: project?.adrs ?? [], cdkDiff: input.cdkDiff },
+          meta: llmMeta(ctx, teamId, projectId, "deploy.explain-diff"),
+        });
+        return { status: 200, body: explanation };
+      },
+    },
+
+    // 9. observe/analyze-incident (background job)
+    {
+      method: "POST",
+      path: "/projects/:projectId/observe/analyze-incident",
+      auth: true,
+      handler: async (ctx) => {
+        const { teamId } = principalOf(ctx);
+        const projectId = ctx.params["projectId"] ?? "";
+        const input = parse(AnalyzeIncidentInputSchema, ctx.body);
+        const project = await loadProject(deps, teamId, projectId);
+        requireSpec(project);
+        return startJob("observe.incident", teamId, projectId, input);
+      },
+    },
+
+    // 10. observe/suggestions
+    {
+      method: "POST",
+      path: "/projects/:projectId/observe/suggestions",
+      auth: true,
+      llm: true,
+      handler: async (ctx) => {
+        const { teamId } = principalOf(ctx);
+        const projectId = ctx.params["projectId"] ?? "";
+        const input = parse(ObserveSuggestionsInputSchema, ctx.body);
+        const project = await loadProject(deps, teamId, projectId);
+        const spec = requireSpec(project);
+
+        const suggestions = await deps.llm.callStructured({
+          schema: ObserveSuggestionsOutputSchema,
+          prompt: OBSERVE_SUGGESTIONS_V1,
+          toolName: "emit_suggestions",
+          toolDescription: "Return improvement suggestions backed by data",
+          context: { spec, adrs: project.adrs, metrics: input.metrics ?? null },
+          meta: llmMeta(ctx, teamId, projectId, "observe.suggestions"),
+        });
+        return { status: 200, body: suggestions };
+      },
+    },
+  ];
+}
+

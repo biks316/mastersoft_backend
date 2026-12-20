@@ -1,0 +1,365 @@
+import type { AddressInfo } from "node:net";
+import type { Server } from "node:http";
+import { exportJWK, generateKeyPair, SignJWT, createLocalJWKSet } from "jose";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { createAuthenticator } from "../http/auth.js";
+import { createApiServer } from "../server.js";
+import { createLocalDependencies, type Dependencies } from "../composition.js";
+import { createLlmService, type ModelInvoker } from "../agent/llm-service.js";
+import { createTeamRateLimiter } from "../agent/rate-limit.js";
+import { createMemoryFileStore, createMemoryProjectStore } from "../store/memory.js";
+import { createMemoryJobQueue, type JobMessage, type JobQueue } from "../jobs/queue.js";
+import { processJob } from "../jobs/worker.js";
+
+const ISS = "https://auth.example.test/pool";
+const AUD = "architect-app";
+const TEAM_CLAIM = "custom:team_id";
+
+const spec = {
+  name: "Orders API",
+  summary: "Take and track orders.",
+  users: ["shop staff"],
+  goals: ["accept orders"],
+  functionalRequirements: [{ id: "FR-1", text: "Create an order" }],
+  nonFunctionalRequirements: [{ id: "NFR-1", text: "Fast reads", slo: "p95 < 300ms" }],
+  constraints: [],
+  openQuestions: [],
+};
+const option = (id: string, name: string) => ({
+  id,
+  name,
+  summary: `${name} summary`,
+  services: ["Lambda"],
+  mermaid: "flowchart LR\n  A-->B",
+  costRange: { dev: "$5/mo (est.)", test: "$5/mo (est.)", prod: "$40/mo (est.)" },
+  pros: ["simple"],
+  cons: ["cold starts"],
+  sloFit: ["p95 met"],
+});
+
+/** Canned model answers keyed by tool name. Tests can override them per case. */
+const canned: Record<string, unknown> = {
+  reply_to_user: { reply: "Got it.", questions: [], specDraft: { name: "Orders API" }, isComplete: true },
+  emit_spec: spec,
+  emit_options: {
+    options: [option("serverless", "Serverless"), option("containers", "Containers")],
+    recommendedId: "serverless",
+    reason: "Fits the load.",
+  },
+  emit_adr: {
+    title: "Use serverless",
+    context: "Spiky load.",
+    decision: "Use Lambda.",
+    optionsConsidered: ["Serverless", "Containers"],
+    consequences: ["Cold starts to watch"],
+  },
+  emit_plan: { files: [{ path: "src/app.ts", purpose: "Entry point" }], assumptions: [], todos: [] },
+  emit_files: { files: [{ path: "src/app.ts", content: "export {};" }] },
+  emit_diff_explanation: {
+    summary: "Adds a queue.",
+    changes: [{ resource: "Queue", action: "create", description: "New queue" }],
+    risks: [],
+    costDelta: "+$1/mo (est.)",
+    requiresApproval: false,
+  },
+  emit_incident_analysis: {
+    summary: "Timeouts.",
+    affectedSlo: "p95 < 300ms",
+    affectedRequirement: "NFR-1",
+    rootCause: "Pool exhausted.",
+    evidence: ["pool wait 2s"],
+    fix: "Raise pool size.",
+    relatedAdrId: null,
+    confidence: 0.6,
+  },
+  emit_suggestions: { suggestions: [] },
+};
+
+let overrides: Record<string, unknown> = {};
+const invoke: ModelInvoker = async (req) => ({
+  toolInput: overrides[req.toolName] ?? canned[req.toolName],
+  inputTokens: 10,
+  outputTokens: 5,
+});
+
+const { privateKey, publicKey } = await generateKeyPair("RS256");
+const jwk = { ...(await exportJWK(publicKey)), alg: "RS256", kid: "test-key" };
+const keys = createLocalJWKSet({ keys: [jwk] });
+
+async function tokenFor(teamId: string, sub = "user-1"): Promise<string> {
+  return new SignJWT({ [TEAM_CLAIM]: teamId })
+    .setProtectedHeader({ alg: "RS256", kid: "test-key" })
+    .setIssuer(ISS)
+    .setAudience(AUD)
+    .setSubject(sub)
+    .setIssuedAt()
+    .setExpirationTime("1h")
+    .sign(privateKey);
+}
+
+let deps: Dependencies;
+let server: Server;
+let baseUrl = "";
+
+function freshDeps(extra: Partial<Dependencies> = {}): Dependencies {
+  return createLocalDependencies({
+    store: createMemoryProjectStore(),
+    files: createMemoryFileStore(),
+    queue: createMemoryJobQueue(),
+    llm: createLlmService({ invoke, log: () => undefined }),
+    authenticator: createAuthenticator({ issuer: ISS, audience: AUD, teamClaim: TEAM_CLAIM }, keys),
+    ...extra,
+  });
+}
+
+async function startServer(d: Dependencies) {
+  deps = d;
+  server = createApiServer({ deps: d });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+  baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+}
+
+async function call(method: "GET" | "POST", path: string, token?: string, body?: unknown) {
+  const res = await fetch(`${baseUrl}${path}`, {
+    method,
+    headers: {
+      ...(token ? { authorization: `Bearer ${token}` } : {}),
+      ...(body !== undefined ? { "content-type": "application/json" } : {}),
+    },
+    ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+  });
+  const text = await res.text();
+  return { status: res.status, body: text ? (JSON.parse(text) as Record<string, unknown>) : null };
+}
+
+/** Runs the queued jobs against the server's own dependencies. */
+async function drainJobs() {
+  const queue = deps.queue as JobQueue & { messages: JobMessage[] };
+  for (const message of queue.messages.splice(0)) {
+    await processJob(message, { store: deps.store, files: deps.files, llm: deps.llm, log: () => undefined });
+  }
+}
+
+beforeAll(async () => {
+  await startServer(freshDeps());
+});
+
+afterAll(async () => {
+  await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
+});
+
+describe("auth", () => {
+  it("rejects a protected route without a token", async () => {
+    const res = await call("POST", "/projects/p1/discover/message", undefined, { message: "hi" });
+    expect(res.status).toBe(401);
+  });
+
+  it("rejects a token signed by another key", async () => {
+    const other = await generateKeyPair("RS256");
+    const forged = await new SignJWT({ [TEAM_CLAIM]: "team-a" })
+      .setProtectedHeader({ alg: "RS256", kid: "test-key" })
+      .setIssuer(ISS)
+      .setAudience(AUD)
+      .setSubject("u")
+      .setExpirationTime("1h")
+      .sign(other.privateKey);
+    const res = await call("POST", "/projects/p1/discover/message", forged, { message: "hi" });
+    expect(res.status).toBe(401);
+  });
+
+  it("fails closed when no issuer is configured", async () => {
+    const d = freshDeps({ authenticator: createAuthenticator({ teamClaim: TEAM_CLAIM }) });
+    const s = createApiServer({ deps: d });
+    await new Promise<void>((resolve) => s.listen(0, "127.0.0.1", () => resolve()));
+    const url = `http://127.0.0.1:${(s.address() as AddressInfo).port}`;
+    const res = await fetch(`${url}/projects/p1/discover/message`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${await tokenFor("team-a")}`, "content-type": "application/json" },
+      body: JSON.stringify({ message: "hi" }),
+    });
+    expect(res.status).toBe(401);
+    await new Promise<void>((resolve) => s.close(() => resolve()));
+  });
+
+  it("answers health without a token", async () => {
+    const res = await call("GET", "/health");
+    expect(res.status).toBe(200);
+  });
+});
+
+describe("project flow", () => {
+  it("runs discovery through design, plan and a background file job", async () => {
+    const t = await tokenFor("team-flow");
+    const pid = "flow-1";
+
+    const msg = await call("POST", `/projects/${pid}/discover/message`, t, { message: "An orders API" });
+    expect(msg.status).toBe(200);
+    expect(msg.body).toMatchObject({ reply: "Got it.", isComplete: true });
+
+    const fin = await call("POST", `/projects/${pid}/discover/finalize`, t, {});
+    expect(fin.status).toBe(200);
+    expect(fin.body).toMatchObject({ name: "Orders API" });
+
+    const opts = await call("POST", `/projects/${pid}/design/options`, t, {});
+    expect(opts.status).toBe(200);
+    expect(opts.body).toMatchObject({ recommendedId: "serverless" });
+
+    const adr = await call("POST", `/projects/${pid}/design/adr`, t, { optionId: "serverless" });
+    expect(adr.status).toBe(200);
+    expect(adr.body).toMatchObject({ id: "adr-1", optionId: "serverless", title: "Use serverless" });
+
+    const plan = await call("POST", `/projects/${pid}/generate/plan`, t, {});
+    expect(plan.status).toBe(200);
+
+    const start = await call("POST", `/projects/${pid}/generate/files`, t, {});
+    expect(start.status).toBe(202);
+    const jobId = start.body?.["jobId"] as string;
+
+    const queued = await call("GET", `/projects/${pid}/jobs/${jobId}`, t);
+    expect(queued.body).toMatchObject({ status: "queued" });
+
+    await drainJobs();
+
+    const done = await call("GET", `/projects/${pid}/jobs/${jobId}`, t);
+    expect(done.body).toMatchObject({
+      status: "succeeded",
+      result: { files: [{ path: "src/app.ts", content: "export {};" }] },
+    });
+  });
+
+  it("rejects finalize before discovery is complete", async () => {
+    const t = await tokenFor("team-early");
+    overrides = { reply_to_user: { reply: "More?", questions: [], specDraft: {}, isComplete: false } };
+    await call("POST", "/projects/early-1/discover/message", t, { message: "hi" });
+    overrides = {};
+    const res = await call("POST", "/projects/early-1/discover/finalize", t, {});
+    expect(res.status).toBe(409);
+    expect(res.body).toMatchObject({ error: "discovery_incomplete" });
+  });
+
+  it("rejects an ADR for an option that does not exist", async () => {
+    const t = await tokenFor("team-opt");
+    await call("POST", "/projects/opt-1/discover/message", t, { message: "hi" });
+    await call("POST", "/projects/opt-1/discover/finalize", t, {});
+    await call("POST", "/projects/opt-1/design/options", t, {});
+    const res = await call("POST", "/projects/opt-1/design/adr", t, { optionId: "nope" });
+    expect(res.status).toBe(400);
+  });
+
+  it("returns 400 with issue paths for an invalid body", async () => {
+    const t = await tokenFor("team-body");
+    const res = await call("POST", "/projects/body-1/discover/message", t, { message: "" });
+    expect(res.status).toBe(400);
+    expect(res.body).toMatchObject({ error: "invalid_body" });
+    expect(JSON.stringify(res.body)).toContain("message");
+  });
+
+  it("returns 400 for malformed JSON", async () => {
+    const t = await tokenFor("team-json");
+    const res = await fetch(`${baseUrl}/projects/json-1/discover/message`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${t}`, "content-type": "application/json" },
+      body: "{not json",
+    });
+    expect(res.status).toBe(400);
+  });
+
+  it("does not let a job from one team be read by another", async () => {
+    const owner = await tokenFor("team-owner");
+    const other = await tokenFor("team-other");
+    await call("POST", "/projects/iso-1/discover/message", owner, { message: "hi" });
+    await call("POST", "/projects/iso-1/discover/finalize", owner, {});
+    await call("POST", "/projects/iso-1/design/options", owner, {});
+    await call("POST", "/projects/iso-1/design/adr", owner, { optionId: "serverless" });
+    await call("POST", "/projects/iso-1/generate/plan", owner, {});
+    const start = await call("POST", "/projects/iso-1/generate/files", owner, {});
+    const jobId = start.body?.["jobId"] as string;
+
+    const leak = await call("GET", `/projects/iso-1/jobs/${jobId}`, other);
+    expect(leak.status).toBe(404);
+    const project = await call("POST", "/projects/iso-1/design/options", other, {});
+    expect(project.status).toBe(404);
+  });
+
+  it("refuses generate/files until a plan exists", async () => {
+    const t = await tokenFor("team-noplan");
+    await call("POST", "/projects/np-1/discover/message", t, { message: "hi" });
+    await call("POST", "/projects/np-1/discover/finalize", t, {});
+    const res = await call("POST", "/projects/np-1/generate/files", t, {});
+    expect(res.status).toBe(409);
+  });
+
+  it("fails the job, not the server, when the model returns an unsafe path", async () => {
+    const t = await tokenFor("team-unsafe");
+    await call("POST", "/projects/us-1/discover/message", t, { message: "hi" });
+    await call("POST", "/projects/us-1/discover/finalize", t, {});
+    await call("POST", "/projects/us-1/generate/plan", t, {});
+    overrides = { emit_files: { files: [{ path: "../../etc/passwd", content: "x" }] } };
+    const start = await call("POST", "/projects/us-1/generate/files", t, {});
+    // The worker runs the model call, so the override must still be active during the drain.
+    await drainJobs();
+    overrides = {};
+    const job = await call("GET", `/projects/us-1/jobs/${start.body?.["jobId"] as string}`, t);
+    expect(job.body).toMatchObject({ status: "failed", error: "unsafe_file_path" });
+  });
+});
+
+describe("other endpoints", () => {
+  it("explains a CDK diff", async () => {
+    const t = await tokenFor("team-diff");
+    const res = await call("POST", "/projects/diff-1/deploy/explain-diff", t, { cdkDiff: "[+] AWS::SQS::Queue Q" });
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({ requiresApproval: false });
+  });
+
+  it("queues an incident analysis job and returns its result", async () => {
+    const t = await tokenFor("team-inc");
+    await call("POST", "/projects/inc-1/discover/message", t, { message: "hi" });
+    await call("POST", "/projects/inc-1/discover/finalize", t, {});
+    const start = await call("POST", "/projects/inc-1/observe/analyze-incident", t, {
+      logs: "ERROR pool wait",
+      traces: "span 2.4s",
+      metrics: "p95 2400ms",
+    });
+    expect(start.status).toBe(202);
+    await drainJobs();
+    const job = await call("GET", `/projects/inc-1/jobs/${start.body?.["jobId"] as string}`, t);
+    expect(job.body).toMatchObject({ status: "succeeded", result: { affectedSlo: "p95 < 300ms" } });
+  });
+
+  it("returns observe suggestions", async () => {
+    const t = await tokenFor("team-sug");
+    await call("POST", "/projects/sug-1/discover/message", t, { message: "hi" });
+    await call("POST", "/projects/sug-1/discover/finalize", t, {});
+    const res = await call("POST", "/projects/sug-1/observe/suggestions", t, {});
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({ suggestions: [] });
+  });
+});
+
+describe("rate limit", () => {
+  it("returns 429 for LLM routes after the team's limit", async () => {
+    const d = freshDeps({ rateLimiter: createTeamRateLimiter({ limit: 1, windowMs: 60_000 }) });
+    const s = createApiServer({ deps: d });
+    await new Promise<void>((resolve) => s.listen(0, "127.0.0.1", () => resolve()));
+    const url = `http://127.0.0.1:${(s.address() as AddressInfo).port}`;
+    const t = await tokenFor("team-rl");
+    const send = () =>
+      fetch(`${url}/projects/rl-1/discover/message`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${t}`, "content-type": "application/json" },
+        body: JSON.stringify({ message: "hi" }),
+      });
+    expect((await send()).status).toBe(200);
+    expect((await send()).status).toBe(429);
+    await new Promise<void>((resolve) => s.close(() => resolve()));
+  });
+});
+
+describe("routing", () => {
+  it("returns 404 for unknown paths and 405 for the wrong method", async () => {
+    const t = await tokenFor("team-route");
+    expect((await call("GET", "/nope")).status).toBe(404);
+    expect((await call("GET", "/projects/p1/discover/message", t)).status).toBe(405);
+  });
+});

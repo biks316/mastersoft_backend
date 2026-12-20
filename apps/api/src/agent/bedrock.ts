@@ -39,7 +39,7 @@ export function createBedrockInvoker(options: BedrockInvokerOptions = {}): Model
         modelId,
         system: [{ text: request.system }],
         messages: [{ role: "user", content: [{ text: request.user }] }],
-        inferenceConfig: { maxTokens, temperature: 0 },
+        inferenceConfig: { maxTokens: request.maxTokens ?? maxTokens, temperature: 0 },
         toolConfig: {
           tools: [
             {
