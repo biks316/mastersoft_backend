@@ -133,6 +133,43 @@ Resources:
                 Effect: Allow
                 Action: [sqs:SendMessage, sqs:ReceiveMessage, sqs:DeleteMessage, sqs:GetQueueAttributes]
                 Resource: !GetAtt JobQueue.Arn
+        # Sandbox runs: start a temporary task, stop it, and delete its files after 30 minutes.
+        - PolicyName: sandbox-runs
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: SandboxRunTask
+                Effect: Allow
+                Action: ecs:RunTask
+                Resource: !Sub arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/architect-sandbox-${Environment}:*
+                Condition:
+                  ArnEquals:
+                    ecs:cluster: !GetAtt Cluster.Arn
+              - Sid: SandboxTaskControl
+                Effect: Allow
+                Action: [ecs:StopTask, ecs:DescribeTasks]
+                Resource: "*"
+                Condition:
+                  ArnEquals:
+                    ecs:cluster: !GetAtt Cluster.Arn
+              - Sid: SandboxPassRoles
+                Effect: Allow
+                Action: iam:PassRole
+                Resource: [!GetAtt ExecutionRole.Arn, !GetAtt SandboxTaskRole.Arn]
+                Condition:
+                  StringEquals:
+                    iam:PassedToService: ecs-tasks.amazonaws.com
+              - Sid: SandboxObjectsList
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt ArtifactBucket.Arn
+                Condition:
+                  StringLike:
+                    s3:prefix: sandbox/*
+              - Sid: SandboxObjectsDelete
+                Effect: Allow
+                Action: s3:DeleteObject
+                Resource: !Sub ${ArtifactBucket.Arn}/sandbox/*
 
   GitHubOidcProvider:
     Type: AWS::IAM::OIDCProvider
@@ -424,6 +461,14 @@ Resources:
               Value: !Ref AuthTeamClaim
             - Name: ALLOWED_ORIGINS
               Value: !Ref AllowedOrigins
+            - Name: SANDBOX_CLUSTER
+              Value: !Ref Cluster
+            - Name: SANDBOX_TASK_FAMILY
+              Value: !Sub architect-sandbox-${Environment}
+            - Name: SANDBOX_SUBNETS
+              Value: !Join [",", [!Ref PublicSubnetA, !Ref PublicSubnetB]]
+            - Name: SANDBOX_SECURITY_GROUP
+              Value: !GetAtt SandboxSecurityGroup.GroupId
           LogConfiguration:
             LogDriver: awslogs
             Options:
@@ -456,6 +501,75 @@ Resources:
         - ContainerName: api
           ContainerPort: !Ref ContainerPort
           TargetGroupArn: !Ref TargetGroup
+
+  # ---------- Sandbox (temporary runs of generated code) ----------
+  # The runner image is the public node image; the run's files come in through a presigned URL.
+  # The sandbox task has no AWS permissions of its own. Its only network access is HTTPS and DNS.
+  SandboxLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /architect/sandbox/${Environment}
+      RetentionInDays: 7
+
+  SandboxSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Sandbox tasks run generated code. Outbound HTTPS and DNS only. No inbound.
+      VpcId: !Ref Vpc
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+        - IpProtocol: udp
+          FromPort: 53
+          ToPort: 53
+          CidrIp: !Ref VpcCidr
+        - IpProtocol: tcp
+          FromPort: 53
+          ToPort: 53
+          CidrIp: !Ref VpcCidr
+
+  SandboxTaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ecs-tasks.amazonaws.com }
+            Action: sts:AssumeRole
+
+  SandboxTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub architect-sandbox-${Environment}
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: "512"
+      Memory: "1024"
+      ExecutionRoleArn: !GetAtt ExecutionRole.Arn
+      TaskRoleArn: !GetAtt SandboxTaskRole.Arn
+      RuntimePlatform:
+        CpuArchitecture: X86_64
+        OperatingSystemFamily: LINUX
+      ContainerDefinitions:
+        - Name: runner
+          Image: node:22-alpine
+          Essential: true
+          User: node
+          # Fetches the runner script from RUNNER_URL (set per run), then runs it.
+          Command:
+            - sh
+            - -c
+            - "node -e \"fetch(process.env.RUNNER_URL).then(r=>{if(!r.ok)throw new Error('runner '+r.status);return r.text()}).then(t=>require('fs').writeFileSync('/tmp/runner.mjs',t))\" && node /tmp/runner.mjs"
+          StopTimeout: 30
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref SandboxLogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: run
 
 Outputs:
   EcrRepositoryUri:

@@ -10,6 +10,7 @@ import {
 } from "./composition.js";
 import { startQueueWorker } from "./jobs/queue.js";
 import { processJob } from "./jobs/worker.js";
+import { sweepExpiredRuns } from "./sandbox/service.js";
 
 export interface ApiServerOptions {
   /** Defaults to in-process dependencies, which persist nothing and accept no tokens. */
@@ -42,6 +43,16 @@ if (isMain) {
   createApiServer({ deps, allowedOrigins: parseOrigins(process.env["ALLOWED_ORIGINS"]) }).listen(port, "0.0.0.0", () => {
     log({ level: "info", message: "api listening", port });
   });
+
+  if (deps.sandbox) {
+    const sandbox = deps.sandbox;
+    // Tears down sandbox runs past their 30 minutes, including any left behind by a crash.
+    setInterval(() => {
+      sweepExpiredRuns(sandbox).catch((err: unknown) => {
+        log({ level: "error", event: "sandbox_sweep_failed", errorName: (err as Error)?.name ?? "unknown" });
+      });
+    }, 60_000).unref();
+  }
 
   const queueUrl = process.env["QUEUE_URL"];
   if (queueUrl) {

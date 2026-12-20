@@ -8,6 +8,10 @@ import { createMemoryFileStore, createMemoryProjectStore } from "./store/memory.
 import { createDynamoProjectStore, createS3FileStore } from "./store/aws.js";
 import type { FileStore, ProjectStore } from "./store/types.js";
 import { createProjectRoutes } from "./routes/projects.js";
+import { createSandboxRoutes } from "./sandbox/routes.js";
+import { createEcsSandboxTasks, createS3SandboxObjects } from "./sandbox/aws.js";
+import type { SandboxDeps } from "./sandbox/service.js";
+import { randomUUID } from "node:crypto";
 
 export interface Dependencies {
   store: ProjectStore;
@@ -16,6 +20,8 @@ export interface Dependencies {
   llm: LlmService;
   authenticator: Authenticator;
   rateLimiter?: RateLimiter;
+  /** Sandbox runs. Absent when the server has no sandbox settings. */
+  sandbox?: SandboxDeps;
 }
 
 export function healthRoute(): Route {
@@ -27,8 +33,12 @@ export function healthRoute(): Route {
   };
 }
 
-export function buildRoutes(deps: Pick<Dependencies, "store" | "files" | "queue" | "llm">): Route[] {
-  return [healthRoute(), ...createProjectRoutes(deps)];
+export function buildRoutes(deps: Pick<Dependencies, "store" | "files" | "queue" | "llm" | "sandbox">): Route[] {
+  return [
+    healthRoute(),
+    ...createProjectRoutes(deps),
+    ...createSandboxRoutes({ store: deps.store, files: deps.files, ...(deps.sandbox ? { sandbox: deps.sandbox } : {}) }),
+  ];
 }
 
 /** In-process dependencies for tests and local runs. Nothing persists, and no token is accepted. */
@@ -76,6 +86,7 @@ export function createProductionDependencies(env: NodeJS.ProcessEnv, log: LogSin
   }
 
   const limit = Number(env["LLM_RATE_LIMIT_PER_MINUTE"] ?? 20);
+  const sandbox = createSandboxDeps(env, bucket, log);
   return {
     store: createDynamoProjectStore(tableName),
     files: createS3FileStore(bucket),
@@ -83,5 +94,26 @@ export function createProductionDependencies(env: NodeJS.ProcessEnv, log: LogSin
     llm: createLlmService({ invoke: createBedrockInvoker(), log }),
     authenticator,
     rateLimiter: createTeamRateLimiter({ limit, windowMs: 60_000 }),
+    ...(sandbox ? { sandbox } : {}),
+  };
+}
+
+/** Sandbox wiring from the SANDBOX_* variables that the stack sets. Without SANDBOX_CLUSTER the feature is off. */
+export function createSandboxDeps(env: NodeJS.ProcessEnv, bucket: string, log: LogSink): SandboxDeps | undefined {
+  const cluster = env["SANDBOX_CLUSTER"];
+  if (!cluster) return undefined;
+  const subnets = (env["SANDBOX_SUBNETS"] ?? "").split(",").map((s) => s.trim()).filter((s) => s.length > 0);
+  const securityGroup = required(env, "SANDBOX_SECURITY_GROUP");
+  return {
+    objects: createS3SandboxObjects(bucket),
+    tasks: createEcsSandboxTasks({
+      cluster,
+      taskFamily: required(env, "SANDBOX_TASK_FAMILY"),
+      subnets,
+      securityGroup,
+    }),
+    now: () => new Date(),
+    newId: () => randomUUID(),
+    log: (entry) => log({ ...entry }),
   };
 }

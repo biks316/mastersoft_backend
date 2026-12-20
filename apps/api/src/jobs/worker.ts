@@ -22,7 +22,7 @@ function errorCode(error: unknown): string {
 }
 
 /** Relative paths only: no absolute paths, no "..", no odd characters. */
-const SAFE_PATH = /^(?!\/)(?!.*(^|\/)\.\.(\/|$))[A-Za-z0-9._\-/]{1,300}$/;
+export const SAFE_PATH = /^(?!\/)(?!.*(^|\/)\.\.(\/|$))[A-Za-z0-9._\-/]{1,300}$/;
 
 export function resultKeyFor(teamId: string, projectId: string, jobId: string): string {
   return `teams/${teamId}/projects/${projectId}/jobs/${jobId}/result.json`;
