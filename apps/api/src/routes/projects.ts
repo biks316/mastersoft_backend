@@ -38,6 +38,8 @@ export interface ProjectRouteDeps {
 }
 
 const MAX_HISTORY_TURNS = 40;
+/** Discovery ends after this many rounds, even if the model still has questions. */
+export const MAX_DISCOVERY_ROUNDS = 5;
 const ObserveSuggestionsInputSchema = z.object({ metrics: z.string().max(MAX_LARGE_TEXT).optional() });
 
 function parse<S extends z.ZodType>(schema: S, body: unknown): z.output<S> {
@@ -129,6 +131,8 @@ export function createProjectRoutes(deps: ProjectRouteDeps): Route[] {
         const project = (await deps.store.getProject(teamId, projectId)) ?? emptyProject(projectId, teamId, now());
         if (project.spec) throw new ApiError(409, "spec_already_finalized");
 
+        // Each round adds one user turn and one assistant turn, so this round's number is half the history plus one.
+        const round = Math.floor(project.discovery.history.length / 2) + 1;
         const reply = await deps.llm.callStructured({
           schema: DiscoverMessageOutputSchema,
           prompt: DISCOVER_MESSAGE_V1,
@@ -138,18 +142,24 @@ export function createProjectRoutes(deps: ProjectRouteDeps): Route[] {
             history: project.discovery.history.slice(-MAX_HISTORY_TURNS),
             specDraft: project.discovery.specDraft,
             message: input.message,
+            round,
+            maxRounds: MAX_DISCOVERY_ROUNDS,
           },
           meta: llmMeta(ctx, teamId, projectId, "discover.message"),
         });
 
+        // The round cap is enforced here, not left to the model: at the last round, discovery ends and no questions are asked.
+        const finished = reply.isComplete || round >= MAX_DISCOVERY_ROUNDS;
+        const result = { ...reply, isComplete: finished, questions: finished ? [] : reply.questions };
+
         project.discovery.history.push({ role: "user", text: input.message }, { role: "assistant", text: reply.reply });
         project.discovery.history = project.discovery.history.slice(-MAX_HISTORY_TURNS);
         project.discovery.specDraft = { ...project.discovery.specDraft, ...reply.specDraft };
-        project.discovery.isComplete = reply.isComplete;
+        project.discovery.isComplete = finished;
         if (reply.specDraft.name) project.name = reply.specDraft.name;
         project.updatedAt = now();
         await deps.store.putProject(project);
-        return { status: 200, body: reply };
+        return { status: 200, body: result };
       },
     },
 

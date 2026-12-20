@@ -10,6 +10,7 @@ export const DISCOVER_MESSAGE_V1: PromptVersion = {
     "Update specDraft with what the user has stated. Leave fields unknown when they are not stated.",
     "Ask at most five focused questions. Each question needs a sensible defaultAnswer the user can accept.",
     "Set isComplete to true only when name, summary, users, goals and functional requirements are all clear.",
+    "The context has round and maxRounds. When round reaches maxRounds, set isComplete to true and ask no questions.",
     "Keep reply short and plain.",
   ].join("\n"),
 };

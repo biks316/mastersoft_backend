@@ -227,6 +227,27 @@ describe("project flow", () => {
     });
   });
 
+  it("ends discovery at the fifth round, even if the model still asks questions", async () => {
+    const t = await tokenFor("team-cap");
+    overrides = {
+      reply_to_user: {
+        reply: "One more?",
+        questions: [{ id: "q", text: "More?", defaultAnswer: "No" }],
+        specDraft: {},
+        isComplete: false,
+      },
+    };
+    const rounds = [];
+    for (let i = 0; i < 5; i++) {
+      rounds.push(await call("POST", "/projects/cap-1/discover/message", t, { message: `round ${i + 1}` }));
+    }
+    overrides = {};
+    expect(rounds[3]?.body).toMatchObject({ isComplete: false, questions: [{ id: "q" }] });
+    expect(rounds[4]?.body).toMatchObject({ isComplete: true, questions: [] });
+    const fin = await call("POST", "/projects/cap-1/discover/finalize", t, {});
+    expect(fin.status).toBe(200);
+  });
+
   it("rejects finalize before discovery is complete", async () => {
     const t = await tokenFor("team-early");
     overrides = { reply_to_user: { reply: "More?", questions: [], specDraft: {}, isComplete: false } };
