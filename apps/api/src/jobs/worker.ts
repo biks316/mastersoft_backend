@@ -46,8 +46,12 @@ export async function processJob(message: JobMessage, deps: WorkerDeps): Promise
   if (!job || job.status !== "queued") return;
 
   const started = Date.now();
-  const setJob = (patch: Partial<JobRecord>) =>
-    deps.store.putJob({ ...job, ...patch, updatedAt: now() });
+  // Each update builds on the latest record, so earlier fields such as progress are kept.
+  let current: JobRecord = job;
+  const setJob = async (patch: Partial<JobRecord>) => {
+    current = { ...current, ...patch, updatedAt: now() };
+    await deps.store.putJob(current);
+  };
 
   await setJob({ status: "running" });
   try {
