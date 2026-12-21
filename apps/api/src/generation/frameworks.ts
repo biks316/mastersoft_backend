@@ -104,7 +104,7 @@ export function springStarterUrl(buildTool: "maven" | "gradle"): string {
   const params = new URLSearchParams({
     type: buildTool === "maven" ? "maven-project" : "gradle-project",
     language: "java",
-    bootVersion: "3.3.5",
+    bootVersion: "4.2.1",
     groupId: "com.example",
     artifactId: "app",
     name: "app",
