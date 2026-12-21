@@ -24,8 +24,8 @@ describe.skipIf(!enabled)("sandbox on AWS (dev)", () => {
     };
     const scope = { teamId: "e2e-team", projectId: "e2e-project" };
     const files = [
-      { path: "package.json", content: JSON.stringify({ name: "e2e", scripts: { test: "node index.js" } }) },
-      { path: "index.js", content: 'console.log("sandbox e2e ok")' },
+      { path: "app.py", content: 'print("sandbox e2e ok")\n' },
+      { path: "test_app.py", content: "def test_ok():\n    assert 1 + 1 == 2\n" },
     ];
 
     const run = await startRun(deps, { ...scope, jobId: "e2e-job", files });
@@ -39,7 +39,7 @@ describe.skipIf(!enabled)("sandbox on AWS (dev)", () => {
       console.log(JSON.stringify(view, null, 2));
       expect(view?.status).toBe("finished");
       expect(view?.result?.exitCode).toBe(0);
-      expect(view?.result?.logs).toContain("sandbox e2e ok");
+      expect(view?.result?.logs).toContain("pytest exited 0");
     } finally {
       // Always stop the task and remove the run's files, whatever the outcome.
       const prefix = `sandbox/${scope.teamId}/${scope.projectId}/${run.id}/`;
