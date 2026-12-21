@@ -2,6 +2,7 @@ import { GenerateFilesResultSchema } from "@architect/shared";
 import { z } from "zod";
 import type { RouteContext, Route } from "../http/app.js";
 import { ApiError, badRequest, notFound } from "../http/errors.js";
+import { CODE_JOB_KINDS } from "../store/types.js";
 import type { FileStore, ProjectStore } from "../store/types.js";
 import { readRun, startRun, type SandboxDeps } from "./service.js";
 
@@ -41,7 +42,7 @@ export function createSandboxRoutes(deps: SandboxRouteDeps): Route[] {
         // The files must come from a finished generate.files job of this project and team.
         const job = await deps.store.getJob(teamId, parsed.data.jobId);
         if (!job || job.projectId !== projectId) throw notFound("job_not_found");
-        if (job.kind !== "generate.files" || job.status !== "succeeded" || !job.resultKey) {
+        if (!CODE_JOB_KINDS.includes(job.kind) || job.status !== "succeeded" || !job.resultKey) {
           throw new ApiError(409, "files_not_ready", "Write the code first, then run it.");
         }
         const files = GenerateFilesResultSchema.safeParse(await deps.files.get(job.resultKey));

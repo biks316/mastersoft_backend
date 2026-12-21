@@ -26,12 +26,16 @@ export interface ProjectRecord {
   options?: DesignOptionsOutput;
   adrs: StoredAdr[];
   plan?: GeneratePlanOutput;
+  /** The framework the code is generated for. Chosen when the plan is made. */
+  framework?: string;
   /** The most recent generate.files job that succeeded. Its result is the project's code. */
   filesJobId?: string;
   updatedAt: string;
 }
 
-export type JobKind = "generate.files" | "observe.incident";
+export type JobKind = "generate.files" | "generate.refine" | "observe.incident";
+/** Jobs whose result is project code. Each can be saved, refined and run. */
+export const CODE_JOB_KINDS: readonly JobKind[] = ["generate.files", "generate.refine"];
 export type JobStatus = "queued" | "running" | "succeeded" | "failed";
 
 export interface JobRecord {

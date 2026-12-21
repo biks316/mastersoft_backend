@@ -1,7 +1,9 @@
 import { z } from "zod";
 import { AnalyzeIncidentOutputSchema, GenerateFilesResultSchema } from "@architect/shared";
 import { LlmCallError, type LlmService } from "../agent/llm-service.js";
-import { GENERATE_FILE_V1 } from "../agent/prompts/generate.v1.js";
+import { GENERATE_FILE_V1, REFINE_FILE_V1, REFINE_PLAN_V1 } from "../agent/prompts/generate.v1.js";
+import { finalizeFiles, frameworkById, springStarterUrl, type FrameworkInfo } from "../generation/frameworks.js";
+import { extractStarter, type StarterFile } from "../generation/starter.js";
 import { OBSERVE_INCIDENT_V1 } from "../agent/prompts/observe.v1.js";
 import type { FileStore, JobRecord, ProjectStore } from "../store/types.js";
 import type { JobMessage } from "./queue.js";
@@ -12,13 +14,49 @@ export interface WorkerDeps {
   llm: LlmService;
   log?: (entry: Record<string, unknown>) => void;
   now?: () => string;
+  /** Downloads a starter zip. Tests replace it; production uses fetch. */
+  fetchBytes?: (url: string) => Promise<Uint8Array>;
 }
 
-const KNOWN_JOB_ERRORS = new Set(["project_not_ready", "plan_missing", "plan_too_large", "unsafe_file_path", "input_missing"]);
+const KNOWN_JOB_ERRORS = new Set([
+  "project_not_ready",
+  "plan_missing",
+  "plan_too_large",
+  "unsafe_file_path",
+  "input_missing",
+  "framework_missing",
+  "source_missing",
+]);
 
 // Each file is one model call, so the number of files bounds the time and cost of a job.
 export const MAX_FILES_PER_JOB = 40;
 const SingleFileSchema = z.object({ content: z.string().min(1).max(60_000) });
+const RefinePlanSchema = z.object({
+  changes: z.array(z.object({ path: z.string().min(1).max(300), purpose: z.string().min(1).max(500) })).max(MAX_FILES_PER_JOB),
+});
+
+interface RefineInput {
+  instruction: string;
+  sourceJobId: string;
+}
+
+async function defaultFetchBytes(url: string): Promise<Uint8Array> {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error("starter_download_failed");
+  return new Uint8Array(await res.arrayBuffer());
+}
+
+/** Downloads the Spring Boot starter and strips its top folder, so paths are relative to the project. */
+async function loadStarter(deps: WorkerDeps, framework: FrameworkInfo): Promise<StarterFile[]> {
+  if (!framework.buildTool) return [];
+  const bytes = await (deps.fetchBytes ?? defaultFetchBytes)(springStarterUrl(framework.buildTool));
+  return extractStarter(bytes).flatMap((f) => {
+    const slash = f.path.indexOf("/");
+    if (slash < 0) return [];
+    const path = f.path.slice(slash + 1);
+    return SAFE_PATH.test(path) ? [{ path, content: f.content }] : [];
+  });
+}
 // Each earlier file is shown to later calls up to this many characters, to keep the prompt small.
 const WRITTEN_PREVIEW_CHARS = 4_000;
 
@@ -61,35 +99,92 @@ export async function processJob(message: JobMessage, deps: WorkerDeps): Promise
     const context = { spec: project.spec, adrs: project.adrs };
     let resultKey: string;
 
-    if (job.kind === "generate.files") {
-      const plan = project.plan;
-      if (!plan) throw new Error("plan_missing");
-      if (plan.files.length > MAX_FILES_PER_JOB) throw new Error("plan_too_large");
-      const planPaths = plan.files.map((f) => f.path);
-      const files: Array<{ path: string; content: string }> = [];
-      for (const [index, planned] of plan.files.entries()) {
-        if (!SAFE_PATH.test(planned.path)) throw new Error("unsafe_file_path");
-        await setJob({ progress: { done: index, total: plan.files.length } });
-        const single = await deps.llm.callStructured({
-          schema: SingleFileSchema,
-          prompt: GENERATE_FILE_V1,
-          toolName: "emit_file",
-          toolDescription: "Return the complete content of the one file",
-          // Files already written, so names, imports and exports stay consistent across files.
-          context: {
-            ...context,
-            file: planned,
-            plan: planPaths,
-            written: files.map((f) => ({ path: f.path, content: f.content.slice(0, WRITTEN_PREVIEW_CHARS) })),
-          },
-          // Nova Micro (the stack model) rejects limits at or near 10,000. Stay well under it.
-          maxTokens: 8_000,
-          meta: { traceId: job.id, teamId: message.teamId, projectId: message.projectId, operation: job.kind },
+    if (job.kind === "generate.files" || job.kind === "generate.refine") {
+      const framework = frameworkById(project.framework);
+      if (!framework) throw new Error("framework_missing");
+      const frameworkContext = { id: framework.id, label: framework.label, language: framework.language, versions: framework.pins };
+      const meta = { traceId: job.id, teamId: message.teamId, projectId: message.projectId, operation: job.kind };
+      let files: StarterFile[];
+      let base: StarterFile[] = [];
+
+      if (job.kind === "generate.files") {
+        const plan = project.plan;
+        if (!plan) throw new Error("plan_missing");
+        if (plan.files.length > MAX_FILES_PER_JOB) throw new Error("plan_too_large");
+        base = await loadStarter(deps, framework);
+        const planPaths = plan.files.map((f) => f.path);
+        const generated: StarterFile[] = [];
+        for (const [index, planned] of plan.files.entries()) {
+          if (!SAFE_PATH.test(planned.path)) throw new Error("unsafe_file_path");
+          await setJob({ progress: { done: index, total: plan.files.length } });
+          const single = await deps.llm.callStructured({
+            schema: SingleFileSchema,
+            prompt: GENERATE_FILE_V1,
+            toolName: "emit_file",
+            toolDescription: "Return the complete content of the one file",
+            // Files already written, so names, imports and exports stay consistent across files.
+            context: {
+              ...context,
+              framework: frameworkContext,
+              starterFiles: base.map((f) => f.path),
+              file: planned,
+              plan: planPaths,
+              written: generated.map((f) => ({ path: f.path, content: f.content.slice(0, WRITTEN_PREVIEW_CHARS) })),
+            },
+            // Nova Micro (the stack model) rejects limits at or near 10,000. Stay well under it.
+            maxTokens: 8_000,
+            meta,
+          });
+          generated.push({ path: planned.path, content: single.content });
+        }
+        files = generated;
+      } else {
+        // Refine: ask which files the change touches, then rewrite each one with the change applied.
+        if (!job.inputKey) throw new Error("input_missing");
+        const input = (await deps.files.get(job.inputKey)) as RefineInput | null;
+        if (!input) throw new Error("input_missing");
+        const source = await deps.store.getJob(message.teamId, input.sourceJobId);
+        const sourceResult = source?.resultKey ? ((await deps.files.get(source.resultKey)) as { files: StarterFile[] } | null) : null;
+        if (!sourceResult) throw new Error("source_missing");
+        const current = sourceResult.files;
+        const paths = current.map((f) => f.path);
+        const plannedChanges = await deps.llm.callStructured({
+          schema: RefinePlanSchema,
+          prompt: REFINE_PLAN_V1,
+          toolName: "emit_changes",
+          toolDescription: "List the files to create or change",
+          context: { ...context, framework: frameworkContext, instruction: input.instruction, files: paths },
+          maxTokens: 2_000,
+          meta,
         });
-        files.push({ path: planned.path, content: single.content });
+        const changes = plannedChanges.changes.filter((c) => SAFE_PATH.test(c.path));
+        const byPath = new Map(current.map((f) => [f.path, f]));
+        for (const [index, change] of changes.entries()) {
+          await setJob({ progress: { done: index, total: changes.length } });
+          const existing = byPath.get(change.path);
+          const single = await deps.llm.callStructured({
+            schema: SingleFileSchema,
+            prompt: REFINE_FILE_V1,
+            toolName: "emit_file",
+            toolDescription: "Return the complete changed file",
+            context: {
+              ...context,
+              framework: frameworkContext,
+              instruction: input.instruction,
+              file: change,
+              current: existing?.content ?? null,
+              files: paths,
+            },
+            maxTokens: 8_000,
+            meta,
+          });
+          byPath.set(change.path, { path: change.path, content: single.content });
+        }
+        files = [...byPath.values()];
       }
-      await setJob({ progress: { done: plan.files.length, total: plan.files.length } });
-      const result = GenerateFilesResultSchema.parse({ files });
+
+      await setJob({ progress: { done: files.length, total: files.length } });
+      const result = GenerateFilesResultSchema.parse({ files: finalizeFiles(base, files, framework) });
       resultKey = resultKeyFor(message.teamId, message.projectId, job.id);
       await deps.files.put(resultKey, result);
     } else {
@@ -109,7 +204,7 @@ export async function processJob(message: JobMessage, deps: WorkerDeps): Promise
     }
 
     await setJob({ status: "succeeded", resultKey });
-    if (job.kind === "generate.files") {
+    if (job.kind === "generate.files" || job.kind === "generate.refine") {
       // Remember which job holds the code, so the UI can find it again after a page reload.
       const project = await deps.store.getProject(message.teamId, message.projectId);
       if (project) await deps.store.putProject({ ...project, filesJobId: job.id, updatedAt: new Date().toISOString() });

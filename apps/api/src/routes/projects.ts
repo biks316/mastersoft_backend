@@ -25,7 +25,8 @@ import { DISCOVER_FINALIZE_V1, DISCOVER_MESSAGE_V1 } from "../agent/prompts/disc
 import type { Route, RouteContext, RouteResult } from "../http/app.js";
 import { ApiError, badRequest, notFound } from "../http/errors.js";
 import type { JobQueue } from "../jobs/queue.js";
-import type { FileStore, JobRecord, ProjectRecord, ProjectStore, StoredAdr } from "../store/types.js";
+import { FRAMEWORK_IDS, frameworkById } from "../generation/frameworks.js";
+import { CODE_JOB_KINDS, type FileStore, type JobRecord, type ProjectRecord, type ProjectStore, type StoredAdr } from "../store/types.js";
 import type { Principal } from "../http/auth.js";
 
 export interface ProjectRouteDeps {
@@ -41,6 +42,9 @@ const MAX_HISTORY_TURNS = 40;
 /** Discovery ends after this many rounds, even if the model still has questions. */
 export const MAX_DISCOVERY_ROUNDS = 5;
 const ObserveSuggestionsInputSchema = z.object({ metrics: z.string().max(MAX_LARGE_TEXT).optional() });
+
+const PlanInputSchema = z.object({ framework: z.enum(FRAMEWORK_IDS) });
+const RefineInputSchema = z.object({ instruction: z.string().trim().min(1).max(2000) });
 
 const SaveGeneratedFileSchema = z.object({
   path: z.string().min(1).max(300),
@@ -267,15 +271,24 @@ export function createProjectRoutes(deps: ProjectRouteDeps): Route[] {
         const projectId = ctx.params["projectId"] ?? "";
         const project = await loadProject(deps, teamId, projectId);
         const spec = requireSpec(project);
+        const input = parse(PlanInputSchema, ctx.body);
+        const framework = frameworkById(input.framework);
+        if (!framework) throw badRequest("unknown_framework");
 
         const plan = await deps.llm.callStructured({
           schema: GeneratePlanOutputSchema,
           prompt: GENERATE_PLAN_V1,
           toolName: "emit_plan",
           toolDescription: "Return the file plan",
-          context: { spec, adrs: project.adrs, recommended: project.options?.recommendedId ?? null },
+          context: {
+            spec,
+            adrs: project.adrs,
+            recommended: project.options?.recommendedId ?? null,
+            framework: { id: framework.id, label: framework.label, language: framework.language, versions: framework.pins },
+          },
           meta: llmMeta(ctx, teamId, projectId, "generate.plan"),
         });
+        project.framework = framework.id;
         project.plan = plan;
         project.updatedAt = now();
         await deps.store.putProject(project);
@@ -294,7 +307,26 @@ export function createProjectRoutes(deps: ProjectRouteDeps): Route[] {
         const project = await loadProject(deps, teamId, projectId);
         requireSpec(project);
         if (!project.plan) throw new ApiError(409, "plan_missing");
+        if (!project.framework) throw new ApiError(409, "framework_missing", "Choose a framework and make the plan first.");
         return startJob("generate.files", teamId, projectId);
+      },
+    },
+
+    // 6d. change generated code. The change is a new job; the previous code stays saved.
+    {
+      method: "POST",
+      path: "/projects/:projectId/jobs/:jobId/refine",
+      auth: true,
+      handler: async (ctx) => {
+        const { teamId } = principalOf(ctx);
+        const projectId = ctx.params["projectId"] ?? "";
+        const input = parse(RefineInputSchema, ctx.body);
+        const source = await deps.store.getJob(teamId, ctx.params["jobId"] ?? "");
+        if (!source || source.projectId !== projectId) throw notFound("job_not_found");
+        if (!CODE_JOB_KINDS.includes(source.kind) || source.status !== "succeeded" || !source.resultKey) {
+          throw new ApiError(409, "code_not_ready", "Write the code first, then change it.");
+        }
+        return startJob("generate.refine", teamId, projectId, { instruction: input.instruction, sourceJobId: source.id });
       },
     },
 
@@ -359,6 +391,7 @@ export function createProjectRoutes(deps: ProjectRouteDeps): Route[] {
             spec: project.spec ?? null,
             options: project.options ?? null,
             plan: project.plan ?? null,
+            framework: project.framework ?? null,
             filesJobId: project.filesJobId ?? null,
           },
         };
@@ -399,7 +432,7 @@ export function createProjectRoutes(deps: ProjectRouteDeps): Route[] {
         const input = parse(SaveGeneratedFileSchema, ctx.body);
         const job = await deps.store.getJob(teamId, ctx.params["jobId"] ?? "");
         if (!job || job.projectId !== projectId) throw notFound("job_not_found");
-        if (job.kind !== "generate.files" || job.status !== "succeeded" || !job.resultKey) {
+        if (!CODE_JOB_KINDS.includes(job.kind) || job.status !== "succeeded" || !job.resultKey) {
           throw badRequest("job_not_editable");
         }
         const result = (await deps.files.get(job.resultKey)) as { files: Array<{ path: string; content: string }> } | null;

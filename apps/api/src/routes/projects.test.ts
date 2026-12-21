@@ -54,6 +54,7 @@ const canned: Record<string, unknown> = {
     consequences: ["Cold starts to watch"],
   },
   emit_plan: { files: [{ path: "src/app.ts", purpose: "Entry point" }], assumptions: [], todos: [] },
+  emit_changes: { changes: [{ path: "src/app.ts", purpose: "Change" }] },
   emit_file: { content: "export {};" },
   emit_diff_explanation: {
     summary: "Adds a queue.",
@@ -208,7 +209,7 @@ describe("project flow", () => {
     expect(adr.status).toBe(200);
     expect(adr.body).toMatchObject({ id: "adr-1", optionId: "serverless", title: "Use serverless" });
 
-    const plan = await call("POST", `/projects/${pid}/generate/plan`, t, {});
+    const plan = await call("POST", `/projects/${pid}/generate/plan`, t, { framework: "flask" });
     expect(plan.status).toBe(200);
 
     const start = await call("POST", `/projects/${pid}/generate/files`, t, {});
@@ -223,7 +224,7 @@ describe("project flow", () => {
     const done = await call("GET", `/projects/${pid}/jobs/${jobId}`, t);
     expect(done.body).toMatchObject({
       status: "succeeded",
-      result: { files: [{ path: "src/app.ts", content: "export {};" }] },
+      result: { files: expect.arrayContaining([{ path: "src/app.ts", content: "export {};" }]) },
     });
   });
 
@@ -292,7 +293,7 @@ describe("project flow", () => {
     await call("POST", "/projects/iso-1/discover/finalize", owner, {});
     await call("POST", "/projects/iso-1/design/options", owner, {});
     await call("POST", "/projects/iso-1/design/adr", owner, { optionId: "serverless" });
-    await call("POST", "/projects/iso-1/generate/plan", owner, {});
+    await call("POST", "/projects/iso-1/generate/plan", owner, { framework: "flask" });
     const start = await call("POST", "/projects/iso-1/generate/files", owner, {});
     const jobId = start.body?.["jobId"] as string;
 
@@ -316,7 +317,7 @@ describe("project flow", () => {
     await call("POST", "/projects/us-1/discover/finalize", t, {});
     // The plan itself names an unsafe path, so the files job must refuse it before any file is written.
     overrides = { emit_plan: { files: [{ path: "../../etc/passwd", purpose: "x" }], assumptions: [], todos: [] } };
-    await call("POST", "/projects/us-1/generate/plan", t, {});
+    await call("POST", "/projects/us-1/generate/plan", t, { framework: "flask" });
     const start = await call("POST", "/projects/us-1/generate/files", t, {});
     await drainJobs();
     overrides = {};
@@ -392,7 +393,7 @@ describe("saving an edited generated file", () => {
     await call("POST", `/projects/${pid}/discover/finalize`, token, {});
     await call("POST", `/projects/${pid}/design/options`, token, {});
     await call("POST", `/projects/${pid}/design/adr`, token, { optionId: "serverless" });
-    await call("POST", `/projects/${pid}/generate/plan`, token, {});
+    await call("POST", `/projects/${pid}/generate/plan`, token, { framework: "flask" });
     const start = await call("POST", `/projects/${pid}/generate/files`, token, {});
     const jobId = start.body?.["jobId"] as string;
     await drainJobs();
@@ -410,7 +411,7 @@ describe("saving an edited generated file", () => {
 
     const job = await call("GET", `/projects/save-1/jobs/${jobId}`, token);
     expect(job.body).toMatchObject({
-      result: { files: [{ path: "src/app.ts", content: "export const edited = true;" }] },
+      result: { files: expect.arrayContaining([{ path: "src/app.ts", content: "export const edited = true;" }]) },
     });
   });
 
@@ -448,7 +449,7 @@ describe("saving an edited generated file", () => {
     });
 
     const job = await call("GET", `/projects/restore-1/jobs/${jobId}`, token);
-    expect(job.body).toMatchObject({ result: { files: [{ path: "src/app.ts" }] } });
+    expect(job.body).toMatchObject({ result: { files: expect.arrayContaining([expect.objectContaining({ path: "src/app.ts" })]) } });
   });
 
   it("does not show another team's project", async () => {
@@ -470,7 +471,7 @@ describe("saving an edited generated file", () => {
 
     const code = await call("GET", "/projects/list-1/code", token);
     expect(code.status).toBe(200);
-    expect(code.body).toMatchObject({ jobId, files: [{ path: "src/app.ts", content: "export {};" }] });
+    expect(code.body).toMatchObject({ jobId, files: expect.arrayContaining([{ path: "src/app.ts", content: "export {};" }]) });
 
     const none = await call("GET", "/projects/list-2/code", token);
     expect(none.status).toBe(404);
@@ -481,5 +482,28 @@ describe("saving an edited generated file", () => {
     const other = await tokenFor("team-list-stranger");
     const list = await call("GET", "/projects", other);
     expect(list.body?.["projects"]).toEqual([]);
+  });
+
+  it("changes saved code as a new job and keeps the old one", async () => {
+    const { token, jobId } = await finishedJob("team-refine", "refine-1");
+    const change = await call("POST", `/projects/refine-1/jobs/${jobId}/refine`, token, { instruction: "add a comment" });
+    expect(change.status).toBe(202);
+    const newJobId = change.body?.["jobId"] as string;
+    await drainJobs();
+
+    const updated = await call("GET", `/projects/refine-1/jobs/${newJobId}`, token);
+    expect(updated.body).toMatchObject({ status: "succeeded", result: { files: expect.arrayContaining([{ path: "src/app.ts", content: "export {};" }]) } });
+    const project = await call("GET", "/projects/refine-1", token);
+    expect(project.body).toMatchObject({ filesJobId: newJobId, framework: "flask" });
+    const original = await call("GET", `/projects/refine-1/jobs/${jobId}`, token);
+    expect(original.status).toBe(200);
+  });
+
+  it("refuses an empty change and an unknown framework", async () => {
+    const { token, jobId } = await finishedJob("team-refine-2", "refine-2");
+    const empty = await call("POST", `/projects/refine-2/jobs/${jobId}/refine`, token, { instruction: "   " });
+    expect(empty.status).toBe(400);
+    const plan = await call("POST", "/projects/refine-2/generate/plan", token, { framework: "cobol" });
+    expect(plan.status).toBe(400);
   });
 });
