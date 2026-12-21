@@ -501,7 +501,7 @@ describe("saving an edited generated file", () => {
 
   it("has no starter for a Python framework", async () => {
     const { token } = await finishedJob("team-starter", "starter-1");
-    const res = await call("GET", "/projects/starter-1/starter", token);
+    const res = await call("POST", "/projects/starter-1/clone", token, {});
     expect(res.status).toBe(409);
     expect(res.body).toMatchObject({ error: "starter_not_available" });
   });

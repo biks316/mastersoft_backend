@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { strToU8, zipSync } from "fflate";
 import { createMemoryFileStore, createMemoryProjectStore } from "../store/memory.js";
 import { MAX_FILES_PER_JOB, processJob } from "./worker.js";
+import { LlmCallError } from "../agent/llm-service.js";
 
 const spec = { name: "demo" } as never;
 
@@ -82,6 +83,29 @@ describe("frameworks and refine", () => {
     const req = result.files.find((f) => f.path === "requirements.txt")?.content ?? "";
     expect(req).toContain("flask==3.0.3");
     expect(req).toContain("werkzeug==3.0.4");
+  });
+
+  it("skips a file the model cannot produce and keeps the starter and the other files", async () => {
+    const { store, files } = await setup(2, "spring-boot-maven");
+    const zip = zipSync({ "app/pom.xml": strToU8("<project>starter</project>") });
+    const callStructured = vi.fn(async (args: { context: { file: { path: string } } }) => {
+      if (args.context.file.path === "src/f0.ts") throw new LlmCallError("model_error", "bad tool use");
+      return { content: "// ok" };
+    });
+    await processJob({ jobId: "j1", teamId: "t1", projectId: "p1" } as never, {
+      store,
+      files,
+      llm: { callStructured } as never,
+      fetchBytes: async () => zip,
+      now: () => "now",
+    });
+    const job = await store.getJob("t1", "j1");
+    expect(job?.status).toBe("succeeded");
+    const result = (await files.get(job!.resultKey!)) as { files: Array<{ path: string; content: string }> };
+    const byPath = new Map(result.files.map((f) => [f.path, f.content]));
+    expect(byPath.get("pom.xml")).toBe("<project>starter</project>");
+    expect(byPath.get("src/f1.ts")).toBe("// ok");
+    expect(byPath.has("src/f0.ts")).toBe(false);
   });
 
   it("starts a Spring Boot project from the starter and keeps generated files on top", async () => {

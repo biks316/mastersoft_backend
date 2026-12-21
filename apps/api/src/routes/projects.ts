@@ -27,6 +27,7 @@ import { ApiError, badRequest, notFound } from "../http/errors.js";
 import type { JobQueue } from "../jobs/queue.js";
 import { FRAMEWORK_IDS, frameworkById, springStarterUrl } from "../generation/frameworks.js";
 import { loadSpringStarter } from "../generation/starter.js";
+import { resultKeyFor } from "../jobs/worker.js";
 import { CODE_JOB_KINDS, type FileStore, type JobRecord, type ProjectRecord, type ProjectStore, type StoredAdr } from "../store/types.js";
 import type { Principal } from "../http/auth.js";
 
@@ -357,19 +358,25 @@ export function createProjectRoutes(deps: ProjectRouteDeps): Route[] {
       },
     },
 
-    // 6a. the framework's starter project, shown before any code is written (no model call)
+    // 6a. clone the framework's starter project and save it as the project's code (no model call)
     {
-      method: "GET",
-      path: "/projects/:projectId/starter",
+      method: "POST",
+      path: "/projects/:projectId/clone",
       auth: true,
       handler: async (ctx) => {
         const { teamId } = principalOf(ctx);
-        const project = await deps.store.getProject(teamId, ctx.params["projectId"] ?? "");
-        if (!project) throw notFound("project_not_found");
+        const projectId = ctx.params["projectId"] ?? "";
+        const project = await loadProject(deps, teamId, projectId);
         const framework = project.framework ? frameworkById(project.framework) : undefined;
         if (!framework?.buildTool) throw new ApiError(409, "starter_not_available");
         const files = await loadSpringStarter(springStarterUrl(framework.buildTool), deps.fetchBytes);
-        return { status: 200, body: { framework: framework.id, files } };
+        const jobId = newId();
+        const stamp = now();
+        const resultKey = resultKeyFor(teamId, projectId, jobId);
+        await deps.files.put(resultKey, { files });
+        await deps.store.putJob({ id: jobId, teamId, projectId, kind: "generate.files", status: "succeeded", resultKey, createdAt: stamp, updatedAt: stamp });
+        await deps.store.putProject({ ...project, filesJobId: jobId, updatedAt: stamp });
+        return { status: 200, body: { jobId, framework: framework.id, files } };
       },
     },
 

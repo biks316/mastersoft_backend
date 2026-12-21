@@ -102,9 +102,11 @@ export async function processJob(message: JobMessage, deps: WorkerDeps): Promise
         base = await loadStarter(deps, framework);
         const planPaths = plan.files.map((f) => f.path);
         const generated: StarterFile[] = [];
+        let lastModelError: LlmCallError | undefined;
         for (const [index, planned] of plan.files.entries()) {
           if (!SAFE_PATH.test(planned.path)) throw new Error("unsafe_file_path");
           await setJob({ progress: { done: index, total: plan.files.length } });
+          try {
           const single = await deps.llm.callStructured({
             schema: SingleFileSchema,
             prompt: GENERATE_FILE_V1,
@@ -124,7 +126,14 @@ export async function processJob(message: JobMessage, deps: WorkerDeps): Promise
             meta,
           });
           generated.push({ path: planned.path, content: single.content });
+          } catch (error) {
+            // One file the model cannot produce should not discard the starter and the other files.
+            if (!(error instanceof LlmCallError)) throw error;
+            lastModelError = error;
+            log({ event: "file_skipped", jobId: job.id, teamId: message.teamId, path: planned.path, errorCode: error.code, meta: { traceId: job.id } });
+          }
         }
+        if (generated.length === 0 && lastModelError) throw lastModelError;
         files = generated;
       } else {
         // Refine: ask which files the change touches, then rewrite each one with the change applied.
