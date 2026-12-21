@@ -213,7 +213,8 @@ export async function processJob(message: JobMessage, deps: WorkerDeps): Promise
   } catch (error) {
     const code = errorCode(error);
     await setJob({ status: "failed", error: code });
-    log({ event: "job_finished", jobId: job.id, teamId: message.teamId, kind: job.kind, outcome: "failed", errorCode: code, latencyMs: Date.now() - started });
+    const detail = error instanceof Error ? `${error.name}: ${error.message}`.slice(0, 300) : String(error).slice(0, 300);
+    log({ event: "job_finished", jobId: job.id, teamId: message.teamId, kind: job.kind, outcome: "failed", errorCode: code, errorDetail: detail, latencyMs: Date.now() - started });
   }
 }
 
