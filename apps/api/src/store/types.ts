@@ -26,6 +26,8 @@ export interface ProjectRecord {
   options?: DesignOptionsOutput;
   adrs: StoredAdr[];
   plan?: GeneratePlanOutput;
+  /** The most recent generate.files job that succeeded. Its result is the project's code. */
+  filesJobId?: string;
   updatedAt: string;
 }
 

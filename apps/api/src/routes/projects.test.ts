@@ -436,4 +436,25 @@ describe("saving an edited generated file", () => {
     });
     expect(leak.status).toBe(404);
   });
+
+  it("restores the project and its latest files job after a reload", async () => {
+    const { token, jobId } = await finishedJob("team-restore", "restore-1");
+    const project = await call("GET", "/projects/restore-1", token);
+    expect(project.status).toBe(200);
+    expect(project.body).toMatchObject({
+      id: "restore-1",
+      filesJobId: jobId,
+      plan: { files: expect.any(Array) },
+    });
+
+    const job = await call("GET", `/projects/restore-1/jobs/${jobId}`, token);
+    expect(job.body).toMatchObject({ result: { files: [{ path: "src/app.ts" }] } });
+  });
+
+  it("does not show another team's project", async () => {
+    await finishedJob("team-restore-owner", "restore-2");
+    const other = await tokenFor("team-restore-stranger");
+    const res = await call("GET", "/projects/restore-2", other);
+    expect(res.status).toBe(404);
+  });
 });

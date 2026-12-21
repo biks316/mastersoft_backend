@@ -298,6 +298,30 @@ export function createProjectRoutes(deps: ProjectRouteDeps): Route[] {
       },
     },
 
+    // 6b. project state, so the UI can restore it after a reload
+    {
+      method: "GET",
+      path: "/projects/:projectId",
+      auth: true,
+      handler: async (ctx) => {
+        const { teamId } = principalOf(ctx);
+        const project = await deps.store.getProject(teamId, ctx.params["projectId"] ?? "");
+        if (!project) throw notFound("project_not_found");
+        return {
+          status: 200,
+          body: {
+            id: project.id,
+            name: project.name,
+            specApproved: project.discovery.isComplete,
+            spec: project.spec ?? null,
+            options: project.options ?? null,
+            plan: project.plan ?? null,
+            filesJobId: project.filesJobId ?? null,
+          },
+        };
+      },
+    },
+
     // 7. job status (for endpoints 6 and 8)
     {
       method: "GET",

@@ -109,6 +109,11 @@ export async function processJob(message: JobMessage, deps: WorkerDeps): Promise
     }
 
     await setJob({ status: "succeeded", resultKey });
+    if (job.kind === "generate.files") {
+      // Remember which job holds the code, so the UI can find it again after a page reload.
+      const project = await deps.store.getProject(message.teamId, message.projectId);
+      if (project) await deps.store.putProject({ ...project, filesJobId: job.id, updatedAt: new Date().toISOString() });
+    }
     log({ event: "job_finished", jobId: job.id, teamId: message.teamId, kind: job.kind, outcome: "succeeded", latencyMs: Date.now() - started });
   } catch (error) {
     const code = errorCode(error);
