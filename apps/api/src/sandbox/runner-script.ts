@@ -1,94 +1,134 @@
 // The script that runs inside a sandbox container. The backend uploads it for each run, and the
-// container fetches it through a presigned URL. It needs only the Node image and these env vars:
+// container fetches it through a presigned URL. It needs only Python 3 and these env vars:
 //   WORKSPACE_URL  presigned GET for workspace.json: { files: [{ path, content }] }
 //   RESULT_URL     presigned PUT where the result JSON is written
-// It writes the files, runs `npm install --ignore-scripts` and `npm test` with a time limit, and
-// uploads one result: { exitCode, timedOut, durationMs, logs, error }. Logs are capped.
-export const RUNNER_SCRIPT = [
-  'import { spawn } from "node:child_process";',
-  'import { mkdir, rm, writeFile, access } from "node:fs/promises";',
-  'import { dirname, resolve, sep } from "node:path";',
-  '',
-  'const WORK = process.env.WORK_DIR || "/tmp/work";',
-  'const TIME_LIMIT_MS = 15 * 60 * 1000;',
-  'const MAX_LOG_CHARS = 200000;',
-  '',
-  'let logs = "";',
-  'function append(text) {',
-  '  if (logs.length < MAX_LOG_CHARS) logs += text.slice(0, MAX_LOG_CHARS - logs.length);',
-  '}',
-  '',
-  'function exists(path) {',
-  '  return access(path).then(() => true, () => false);',
-  '}',
-  '',
-  '// Runs one command in WORK. Output goes to the log. Returns { code, timedOut }.',
-  'function run(command, args, deadline) {',
-  '  return new Promise((done) => {',
-  '    const child = spawn(command, args, {',
-  '      cwd: WORK,',
-  '      env: { PATH: process.env.PATH, HOME: "/tmp", CI: "1", NODE_ENV: "test", npm_config_update_notifier: "false" },',
-  '      stdio: ["ignore", "pipe", "pipe"],',
-  '    });',
-  '    let timedOut = false;',
-  '    const left = Math.max(1000, deadline - Date.now());',
-  '    const timer = setTimeout(() => { timedOut = true; child.kill("SIGKILL"); }, left);',
-  '    child.stdout.on("data", (d) => append(d.toString()));',
-  '    child.stderr.on("data", (d) => append(d.toString()));',
-  '    child.on("error", (err) => { clearTimeout(timer); append("failed to start " + command + ": " + err.message + "\\n"); done({ code: 1, timedOut: false }); });',
-  '    child.on("close", (code) => { clearTimeout(timer); done({ code: code === null ? 1 : code, timedOut }); });',
-  '  });',
-  '}',
-  '',
-  'async function main() {',
-  '  const started = Date.now();',
-  '  const deadline = started + TIME_LIMIT_MS;',
-  '  let exitCode = 0;',
-  '  let timedOut = false;',
-  '  let error = null;',
-  '  try {',
-  '    const res = await fetch(process.env.WORKSPACE_URL);',
-  '    if (!res.ok) throw new Error("workspace download failed: " + res.status);',
-  '    const body = await res.json();',
-  '    const files = Array.isArray(body.files) ? body.files : [];',
-  '    await rm(WORK, { recursive: true, force: true });',
-  '    await mkdir(WORK, { recursive: true });',
-  '    for (const file of files) {',
-  '      const target = resolve(WORK, file.path);',
-  '      if (!target.startsWith(WORK + sep)) throw new Error("unsafe path in workspace");',
-  '      await mkdir(dirname(target), { recursive: true });',
-  '      await writeFile(target, String(file.content));',
-  '    }',
-  '    append("wrote " + files.length + " files\\n");',
-  '    if (await exists(WORK + "/package.json")) {',
-  '      const install = await run("npm", ["install", "--ignore-scripts", "--no-audit", "--no-fund"], deadline);',
-  '      append("npm install exited " + install.code + "\\n");',
-  '      if (install.timedOut) timedOut = true;',
-  '      exitCode = install.code;',
-  '      if (exitCode === 0 && !timedOut) {',
-  '        const test = await run("npm", ["test", "--if-present"], deadline);',
-  '        append("npm test exited " + test.code + "\\n");',
-  '        if (test.timedOut) timedOut = true;',
-  '        exitCode = test.code;',
-  '      }',
-  '    } else {',
-  '      append("no package.json, nothing to run\\n");',
-  '    }',
-  '  } catch (err) {',
-  '    exitCode = 1;',
-  '    error = err instanceof Error ? err.message : "runner error";',
-  '  }',
-  '  const result = { exitCode, timedOut, durationMs: Date.now() - started, logs, error };',
-  '  await fetch(process.env.RESULT_URL, {',
-  '    method: "PUT",',
-  '    headers: { "content-type": "application/json" },',
-  '    body: JSON.stringify(result),',
-  '  });',
-  '}',
-  '',
-  'main().catch((err) => {',
-  '  console.error(err);',
-  '  process.exitCode = 1;',
-  '});',
-  '',
-].join("\n");
+// It writes the files, checks that every .py file compiles, installs requirements.txt, and runs
+// pytest when test files exist, all under a time limit. It uploads one result:
+// { exitCode, timedOut, durationMs, logs, error }. Logs are capped.
+// Node projects are not supported yet: the runner reports that and exits with an error.
+export const RUNNER_SCRIPT = String.raw`
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+import urllib.request
+from glob import glob
+
+WORK = os.environ.get("WORK_DIR", "/tmp/work")
+TIME_LIMIT = 15 * 60
+MAX_LOG_CHARS = 200000
+
+logs = []
+log_size = 0
+
+
+def append(text):
+    global log_size
+    if log_size >= MAX_LOG_CHARS or not text:
+        return
+    chunk = text[: MAX_LOG_CHARS - log_size]
+    logs.append(chunk)
+    log_size += len(chunk)
+
+
+def run(args, deadline):
+    """Runs one command in WORK. Returns (exit code, timed out)."""
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "HOME": "/tmp",
+        "CI": "1",
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PIP_NO_INPUT": "1",
+        "PIP_DISABLE_PIP_VERSION_CHECK": "1",
+    }
+    left = max(1, deadline - time.time())
+    try:
+        proc = subprocess.run(args, cwd=WORK, env=env, capture_output=True, text=True, timeout=left)
+        append(proc.stdout + proc.stderr)
+        return proc.returncode, False
+    except subprocess.TimeoutExpired as err:
+        append(err.stdout if isinstance(err.stdout, str) else "")
+        append("\nstopped: time limit reached\n")
+        return 1, True
+    except OSError as err:
+        append("failed to start " + args[0] + ": " + str(err) + "\n")
+        return 1, False
+
+
+def has_tests():
+    return bool(glob(os.path.join(WORK, "**", "test_*.py"), recursive=True) or glob(os.path.join(WORK, "**", "*_test.py"), recursive=True))
+
+
+def pytest_installed():
+    probe = subprocess.run([sys.executable, "-c", "import pytest"], capture_output=True)
+    return probe.returncode == 0
+
+
+def main():
+    started = time.time()
+    deadline = started + TIME_LIMIT
+    exit_code = 0
+    timed_out = False
+    error = None
+    try:
+        with urllib.request.urlopen(os.environ["WORKSPACE_URL"]) as res:
+            body = json.load(res)
+        files = body.get("files", [])
+        shutil.rmtree(WORK, ignore_errors=True)
+        os.makedirs(WORK)
+        base = os.path.realpath(WORK)
+        for item in files:
+            target = os.path.realpath(os.path.join(WORK, item["path"]))
+            if not target.startswith(base + os.sep):
+                raise ValueError("unsafe path in workspace")
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with open(target, "w", encoding="utf-8") as fh:
+                fh.write(str(item["content"]))
+        append("wrote " + str(len(files)) + " files\n")
+
+        if os.path.exists(os.path.join(WORK, "package.json")):
+            append("Node projects are not supported by the sandbox yet.\n")
+            exit_code = 1
+        elif not glob(os.path.join(WORK, "**", "*.py"), recursive=True):
+            append("no Python files, nothing to run\n")
+        else:
+            steps = [("compile", [sys.executable, "-m", "compileall", "-q", "."])]
+            if os.path.exists(os.path.join(WORK, "requirements.txt")):
+                steps.append(("pip install", [sys.executable, "-m", "pip", "install", "--user", "-q", "-r", "requirements.txt"]))
+            if has_tests():
+                if not pytest_installed():
+                    steps.append(("pip install pytest", [sys.executable, "-m", "pip", "install", "--user", "-q", "pytest"]))
+                steps.append(("pytest", [sys.executable, "-m", "pytest", "-q"]))
+            for name, args in steps:
+                code, timeout = run(args, deadline)
+                append(name + " exited " + str(code) + "\n")
+                if timeout:
+                    timed_out = True
+                if code != 0 or timeout:
+                    exit_code = code or 1
+                    break
+    except Exception as err:
+        exit_code = 1
+        error = str(err) or "runner error"
+
+    result = {
+        "exitCode": exit_code,
+        "timedOut": timed_out,
+        "durationMs": int((time.time() - started) * 1000),
+        "logs": "".join(logs),
+        "error": error,
+    }
+    req = urllib.request.Request(
+        os.environ["RESULT_URL"],
+        data=json.dumps(result).encode("utf-8"),
+        method="PUT",
+        headers={"content-type": "application/json"},
+    )
+    urllib.request.urlopen(req).close()
+
+
+if __name__ == "__main__":
+    main()
+`;

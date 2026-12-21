@@ -43,10 +43,10 @@ afterEach(async () => {
 
 async function runRunner(): Promise<void> {
   const dir = await mkdtemp(join(tmpdir(), "runner-test-"));
-  const script = join(dir, "runner.mjs");
+  const script = join(dir, "runner.py");
   await writeFile(script, RUNNER_SCRIPT);
   await new Promise<void>((resolve, reject) => {
-    const child = spawn(process.execPath, [script], {
+    const child = spawn("python3", [script], {
       env: {
         PATH: process.env.PATH,
         WORKSPACE_URL: `${baseUrl}/workspace`,
@@ -61,27 +61,35 @@ async function runRunner(): Promise<void> {
 }
 
 describe("sandbox runner", () => {
-  it("runs npm test in the workspace and uploads the result", async () => {
+  it("compiles the Python files, runs pytest and uploads the result", async () => {
     workspace = {
       files: [
-        { path: "package.json", content: JSON.stringify({ name: "demo", scripts: { test: "node index.js" } }) },
-        { path: "index.js", content: 'console.log("hello from sandbox")' },
+        { path: "app.py", content: "def add(a, b):\n    return a + b\n" },
+        { path: "test_app.py", content: "from app import add\n\ndef test_add():\n    assert add(2, 3) == 5\n" },
       ],
     };
     await runRunner();
     expect(captured).toMatchObject({ exitCode: 0, timedOut: false, error: null });
-    expect(String(captured?.["logs"])).toContain("hello from sandbox");
+    expect(String(captured?.["logs"])).toContain("pytest exited 0");
   }, 120_000);
 
-  it("reports a workspace with no package.json without failing", async () => {
+  it("reports a failing test as a failed run", async () => {
+    workspace = {
+      files: [{ path: "test_bad.py", content: "def test_bad():\n    assert False\n" }],
+    };
+    await runRunner();
+    expect(captured).toMatchObject({ exitCode: 1, error: null });
+  }, 120_000);
+
+  it("reports a workspace with no Python files without failing", async () => {
     workspace = { files: [{ path: "README.md", content: "# demo" }] };
     await runRunner();
     expect(captured).toMatchObject({ exitCode: 0, error: null });
-    expect(String(captured?.["logs"])).toContain("no package.json");
+    expect(String(captured?.["logs"])).toContain("no Python files");
   }, 60_000);
 
   it("refuses a path that escapes the work folder", async () => {
-    workspace = { files: [{ path: "../escape.js", content: "x" }] };
+    workspace = { files: [{ path: "../escape.py", content: "x" }] };
     await runRunner();
     expect(captured).toMatchObject({ exitCode: 1, error: "unsafe path in workspace" });
   }, 60_000);

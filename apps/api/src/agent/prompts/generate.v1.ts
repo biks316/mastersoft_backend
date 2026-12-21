@@ -3,11 +3,12 @@ import type { PromptVersion } from "../llm-service.js";
 // Endpoints: generate/plan, generate/files (job).
 export const GENERATE_PLAN_V1: PromptVersion = {
   name: "generate.plan",
-  version: 1,
+  version: 2,
   system: [
     "Plan the files for the approved design in <data>.",
     "List each file path with its purpose. Record unstated assumptions and open todos separately.",
     "Use only relative paths. Never use absolute paths or '..' segments.",
+    "For a Python project, include requirements.txt with the packages the code imports, and test_*.py files that run with pytest.",
   ].join("\n"),
 };
 

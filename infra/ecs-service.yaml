@@ -563,14 +563,14 @@ Resources:
         OperatingSystemFamily: LINUX
       ContainerDefinitions:
         - Name: runner
-          Image: node:22-alpine
+          Image: python:3.12-slim
           Essential: true
-          User: node
+          User: "65534"
           # Fetches the runner script from RUNNER_URL (set per run), then runs it.
           Command:
             - sh
             - -c
-            - "node -e \"fetch(process.env.RUNNER_URL).then(r=>{if(!r.ok)throw new Error('runner '+r.status);return r.text()}).then(t=>require('fs').writeFileSync('/tmp/runner.mjs',t))\" && node /tmp/runner.mjs"
+            - "python3 -c \"import os,urllib.request;open('/tmp/runner.py','wb').write(urllib.request.urlopen(os.environ['RUNNER_URL']).read())\" && python3 /tmp/runner.py"
           StopTimeout: 30
           LogConfiguration:
             LogDriver: awslogs
