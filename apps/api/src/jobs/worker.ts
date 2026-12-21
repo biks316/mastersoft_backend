@@ -3,7 +3,7 @@ import { AnalyzeIncidentOutputSchema, GenerateFilesResultSchema } from "@archite
 import { LlmCallError, type LlmService } from "../agent/llm-service.js";
 import { GENERATE_FILE_V1, REFINE_FILE_V1, REFINE_PLAN_V1 } from "../agent/prompts/generate.v1.js";
 import { finalizeFiles, frameworkById, springStarterUrl, type FrameworkInfo } from "../generation/frameworks.js";
-import { extractStarter, type StarterFile } from "../generation/starter.js";
+import { loadSpringStarter, type StarterFile } from "../generation/starter.js";
 import { OBSERVE_INCIDENT_V1 } from "../agent/prompts/observe.v1.js";
 import type { FileStore, JobRecord, ProjectStore } from "../store/types.js";
 import type { JobMessage } from "./queue.js";
@@ -40,22 +40,10 @@ interface RefineInput {
   sourceJobId: string;
 }
 
-async function defaultFetchBytes(url: string): Promise<Uint8Array> {
-  const res = await fetch(url);
-  if (!res.ok) throw new Error("starter_download_failed");
-  return new Uint8Array(await res.arrayBuffer());
-}
-
-/** Downloads the Spring Boot starter and strips its top folder, so paths are relative to the project. */
+/** Downloads the Spring Boot starter for a framework; other frameworks have none. */
 async function loadStarter(deps: WorkerDeps, framework: FrameworkInfo): Promise<StarterFile[]> {
   if (!framework.buildTool) return [];
-  const bytes = await (deps.fetchBytes ?? defaultFetchBytes)(springStarterUrl(framework.buildTool));
-  return extractStarter(bytes).flatMap((f) => {
-    const slash = f.path.indexOf("/");
-    if (slash < 0) return [];
-    const path = f.path.slice(slash + 1);
-    return SAFE_PATH.test(path) ? [{ path, content: f.content }] : [];
-  });
+  return loadSpringStarter(springStarterUrl(framework.buildTool), deps.fetchBytes);
 }
 // Each earlier file is shown to later calls up to this many characters, to keep the prompt small.
 const WRITTEN_PREVIEW_CHARS = 4_000;

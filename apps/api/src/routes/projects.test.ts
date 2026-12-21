@@ -499,6 +499,13 @@ describe("saving an edited generated file", () => {
     expect(original.status).toBe(200);
   });
 
+  it("has no starter for a Python framework", async () => {
+    const { token } = await finishedJob("team-starter", "starter-1");
+    const res = await call("GET", "/projects/starter-1/starter", token);
+    expect(res.status).toBe(409);
+    expect(res.body).toMatchObject({ error: "starter_not_available" });
+  });
+
   it("refuses an empty change and an unknown framework", async () => {
     const { token, jobId } = await finishedJob("team-refine-2", "refine-2");
     const empty = await call("POST", `/projects/refine-2/jobs/${jobId}/refine`, token, { instruction: "   " });
