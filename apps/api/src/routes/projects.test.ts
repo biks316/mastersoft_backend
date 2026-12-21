@@ -457,4 +457,29 @@ describe("saving an edited generated file", () => {
     const res = await call("GET", "/projects/restore-2", other);
     expect(res.status).toBe(404);
   });
+
+  it("lists the team's projects and serves the latest code", async () => {
+    const { token, jobId } = await finishedJob("team-list", "list-1");
+    await call("POST", "/projects/list-2/discover/message", token, { message: "Another idea" });
+
+    const list = await call("GET", "/projects", token);
+    expect(list.status).toBe(200);
+    const projects = list.body?.["projects"] as Array<{ id: string; hasCode: boolean }>;
+    expect(projects.map((p) => p.id).sort()).toEqual(["list-1", "list-2"]);
+    expect(projects.find((p) => p.id === "list-1")).toMatchObject({ hasCode: true });
+
+    const code = await call("GET", "/projects/list-1/code", token);
+    expect(code.status).toBe(200);
+    expect(code.body).toMatchObject({ jobId, files: [{ path: "src/app.ts", content: "export {};" }] });
+
+    const none = await call("GET", "/projects/list-2/code", token);
+    expect(none.status).toBe(404);
+  });
+
+  it("keeps one team's projects out of another team's list", async () => {
+    await finishedJob("team-list-owner", "list-3");
+    const other = await tokenFor("team-list-stranger");
+    const list = await call("GET", "/projects", other);
+    expect(list.body?.["projects"]).toEqual([]);
+  });
 });

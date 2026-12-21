@@ -10,6 +10,12 @@ export function createMemoryProjectStore(): ProjectStore {
       const r = projects.get(pk(teamId, projectId));
       return r ? structuredClone(r) : null;
     },
+    async listProjects(teamId) {
+      return [...projects.entries()]
+        .filter(([key]) => key.startsWith(`${teamId}\u0000`))
+        .map(([, r]) => structuredClone(r))
+        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    },
     async putProject(record) {
       projects.set(pk(record.teamId, record.id), structuredClone(record));
     },

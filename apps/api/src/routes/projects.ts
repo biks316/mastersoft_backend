@@ -298,6 +298,49 @@ export function createProjectRoutes(deps: ProjectRouteDeps): Route[] {
       },
     },
 
+    // 6a. the team's projects, for the "Old projects" list
+    {
+      method: "GET",
+      path: "/projects",
+      auth: true,
+      handler: async (ctx) => {
+        const { teamId } = principalOf(ctx);
+        const projects = await deps.store.listProjects(teamId);
+        return {
+          status: 200,
+          body: {
+            projects: projects.map((p) => ({
+              id: p.id,
+              name: p.name,
+              specApproved: p.discovery.isComplete,
+              hasPlan: Boolean(p.plan),
+              hasCode: Boolean(p.filesJobId),
+              updatedAt: p.updatedAt,
+            })),
+          },
+        };
+      },
+    },
+
+    // 6c. the latest generated code for a project, served from storage
+    {
+      method: "GET",
+      path: "/projects/:projectId/code",
+      auth: true,
+      handler: async (ctx) => {
+        const { teamId } = principalOf(ctx);
+        const projectId = ctx.params["projectId"] ?? "";
+        const project = await deps.store.getProject(teamId, projectId);
+        if (!project) throw notFound("project_not_found");
+        if (!project.filesJobId) throw notFound("code_not_found");
+        const job = await deps.store.getJob(teamId, project.filesJobId);
+        if (!job || job.status !== "succeeded" || !job.resultKey) throw notFound("code_not_found");
+        const result = (await deps.files.get(job.resultKey)) as { files: unknown[] } | null;
+        if (!result) throw notFound("code_not_found");
+        return { status: 200, body: { jobId: job.id, files: result.files } };
+      },
+    },
+
     // 6b. project state, so the UI can restore it after a reload
     {
       method: "GET",

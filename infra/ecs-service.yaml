@@ -147,6 +147,11 @@ Resources:
                 Condition:
                   ArnEquals:
                     ecs:cluster: !GetAtt Cluster.Arn
+              - Sid: SandboxTagTasks
+                # RunTask tags each sandbox task, so the API also needs TagResource on tasks in the cluster.
+                Effect: Allow
+                Action: ecs:TagResource
+                Resource: !Sub arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:task/${Cluster}/*
               - Sid: SandboxTaskControl
                 Effect: Allow
                 Action: [ecs:StopTask, ecs:DescribeTasks]

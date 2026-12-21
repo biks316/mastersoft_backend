@@ -57,6 +57,8 @@ export interface JobRecord {
  */
 export interface ProjectStore {
   getProject(teamId: string, projectId: string): Promise<ProjectRecord | null>;
+  /** The team's projects, most recently updated first. */
+  listProjects(teamId: string): Promise<ProjectRecord[]>;
   putProject(record: ProjectRecord): Promise<void>;
   getJob(teamId: string, jobId: string): Promise<JobRecord | null>;
   putJob(record: JobRecord): Promise<void>;

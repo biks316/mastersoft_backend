@@ -1,5 +1,5 @@
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
-import { DynamoDBDocumentClient, GetCommand, PutCommand } from "@aws-sdk/lib-dynamodb";
+import { DynamoDBDocumentClient, GetCommand, PutCommand, QueryCommand } from "@aws-sdk/lib-dynamodb";
 import { GetObjectCommand, PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
 import type { FileStore, JobRecord, ProjectRecord, ProjectStore } from "./types.js";
 
@@ -29,6 +29,19 @@ export function createDynamoProjectStore(tableName: string, client?: DynamoDBDoc
 
   return {
     getProject: (teamId, projectId) => read<ProjectRecord>(teamId, `PROJECT#${projectId}`),
+    async listProjects(teamId) {
+      // One page of up to 200 projects per team; the sort key prefix keeps jobs out of the result.
+      const out = await doc.send(
+        new QueryCommand({
+          TableName: tableName,
+          KeyConditionExpression: "pk = :pk AND begins_with(sk, :prefix)",
+          ExpressionAttributeValues: { ":pk": `TEAM#${teamId}`, ":prefix": "PROJECT#" },
+          Limit: 200,
+        }),
+      );
+      const records = (out.Items ?? []).map((item) => JSON.parse(String(item["data"])) as ProjectRecord);
+      return records.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    },
     putProject: (r) => write(r.teamId, `PROJECT#${r.id}`, r, r.updatedAt),
     getJob: (teamId, jobId) => read<JobRecord>(teamId, `JOB#${jobId}`),
     putJob: (r) => write(r.teamId, `JOB#${r.id}`, r, r.updatedAt),
