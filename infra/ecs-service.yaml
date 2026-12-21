@@ -125,7 +125,8 @@ Resources:
                   - !Sub arn:aws:bedrock:*:${AWS::AccountId}:inference-profile/us.amazon.nova-lite-v1:0
               - Sid: ProjectTable
                 Effect: Allow
-                Action: [dynamodb:GetItem, dynamodb:PutItem]
+                # Query lists one team's projects (partition key only, no index).
+                Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:Query]
                 Resource: !GetAtt ProjectTable.Arn
               - Sid: ArtifactObjects
                 Effect: Allow
