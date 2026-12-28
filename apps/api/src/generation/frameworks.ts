@@ -85,6 +85,9 @@ function packageName(raw: string): string {
  * Builds requirements.txt from the framework pins plus the packages the model listed.
  * Versions the model chose are dropped: pinned packages use the framework pins, and the rest install latest.
  */
+/** Packages a project may need at run time or in tests without importing them in the code. */
+const RUNTIME_TOOLS = new Set(["gunicorn", "uvicorn", "pytest", "pytest-asyncio", "pytest-cov"]);
+
 export function mergePythonRequirements(
   modelText: string | null,
   pins: Record<string, string>,
@@ -96,13 +99,17 @@ export function mergePythonRequirements(
   for (const name of required) {
     if (!pinned.has(packageName(name))) extras.add(packageName(name));
   }
+  const imported = new Set(required.map((name) => packageName(name)));
   for (const rawLine of (modelText ?? "").split("\n")) {
     const line = rawLine.split("#")[0]?.trim() ?? "";
     if (!line || line.startsWith("-") || line.includes("://")) continue;
     const match = /^([A-Za-z0-9][A-Za-z0-9._-]*)/.exec(line);
     if (!match) continue;
     const name = packageName(match[1] ?? "");
-    if (!pinned.has(name)) extras.add(name);
+    if (pinned.has(name)) continue;
+    // The model's file is not trusted: a word it wrote by mistake (from, if, app-run) is not a package.
+    // Keep a line only when the code imports it or it is a common server or test tool.
+    if (imported.has(name) || RUNTIME_TOOLS.has(name)) extras.add(name);
   }
   const lines = [...pinned.entries()].map(([name, version]) => `${name}==${version}`);
   lines.push(...[...extras].sort());
