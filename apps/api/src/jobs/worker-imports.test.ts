@@ -1,9 +1,12 @@
 import { describe, expect, it } from "vitest";
 import { createMemoryFileStore, createMemoryProjectStore } from "../store/memory.js";
+import { LlmCallError } from "../agent/llm-service.js";
 import { processJob } from "./worker.js";
 
-// Scripted model: each file has an answer. A repair call (one with importProblems) gets its own answer.
-async function run(repairAnswer: string) {
+type Behaviour = { createdModule?: string | "fail"; repairedImporter?: string };
+
+// Scripted model. A call for a file that is not in the plan creates a module; a call with importProblems repairs an importer.
+async function run(behaviour: Behaviour) {
   const store = createMemoryProjectStore();
   const files = createMemoryFileStore();
   const plan = {
@@ -20,33 +23,49 @@ async function run(repairAnswer: string) {
   } as never);
   await store.putJob({ id: "j1", teamId: "t1", projectId: "p1", kind: "generate.files", status: "queued", updatedAt: "now" } as never);
 
-  const repairCalls: unknown[] = [];
+  const repairCalls: string[] = [];
+  const createCalls: string[] = [];
   const callStructured = async (args: { context: Record<string, unknown> & { file: { path: string } } }) => {
+    const path = args.context.file.path;
     if (args.context["importProblems"]) {
-      repairCalls.push(args.context["importProblems"]);
-      return { content: repairAnswer };
+      repairCalls.push(path);
+      if (!behaviour.repairedImporter) return { content: "from.database import Base\n" };
+      return { content: behaviour.repairedImporter };
     }
-    if (args.context.file.path === "app/crud.py") return { content: "Base = object()\n" };
+    if (path === "app/database.py" && !String((args.context.file as unknown as { purpose: string }).purpose).includes("crud")) {
+      createCalls.push(path);
+      if (behaviour.createdModule === "fail") throw new LlmCallError("model_error", "emit_file");
+      return { content: behaviour.createdModule ?? "Base = object()\ndef get_db():\n    return None\n" };
+    }
+    if (path === "app/crud.py") return { content: "Base = object()\n" };
     return { content: "from.database import Base\n" };
   };
   await processJob({ jobId: "j1", teamId: "t1", projectId: "p1" } as never, { store, files, llm: { callStructured } as never, now: () => "now" });
   const job = await store.getJob("t1", "j1");
-  return { job, files, repairCalls };
+  const result = job?.resultKey ? ((await files.get(job.resultKey)) as { files: Array<{ path: string; content: string }> }) : null;
+  return { job, result, repairCalls, createCalls };
 }
 
 describe("generate.files import repair", () => {
-  it("repairs a file that imports a missing module, then saves the job", async () => {
-    const { job, files, repairCalls } = await run("from app.crud import Base\n");
+  it("generates the missing module, so the importing file resolves without a rewrite", async () => {
+    const { job, result, repairCalls, createCalls } = await run({});
     expect(job?.status).toBe("succeeded");
-    expect(repairCalls).toHaveLength(1);
-    expect(repairCalls[0]).toEqual([expect.objectContaining({ target: "app.database", statement: "from.database import Base" })]);
-    const result = (await files.get(job!.resultKey!)) as { files: Array<{ path: string; content: string }> };
-    expect(result.files.find((f) => f.path === "app/schemas.py")?.content).toBe("from app.crud import Base\n");
+    expect(createCalls).toEqual(["app/database.py"]);
+    expect(repairCalls).toEqual([]);
+    expect(result?.files.find((f) => f.path === "app/database.py")?.content).toContain("def get_db");
   });
 
-  it("fails the job, and saves nothing, when the file is still broken after the repair", async () => {
-    const { job } = await run("from.database import Base\n");
+  it("rewrites the importing file when the module cannot be generated", async () => {
+    const { job, result, repairCalls } = await run({ createdModule: "fail", repairedImporter: "from app.crud import Base\n" });
+    expect(job?.status).toBe("succeeded");
+    expect(repairCalls).toEqual(["app/schemas.py"]);
+    expect(result?.files.find((f) => f.path === "app/schemas.py")?.content).toBe("from app.crud import Base\n");
+  });
+
+  it("fails the job, and saves nothing, when neither the module nor the rewrite can be made", async () => {
+    const { job, result } = await run({ createdModule: "fail" });
     expect(job?.status).toBe("failed");
     expect(job?.error).toBe("unresolved_imports");
+    expect(result).toBeNull();
   });
 });

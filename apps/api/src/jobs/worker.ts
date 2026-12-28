@@ -3,7 +3,14 @@ import { AnalyzeIncidentOutputSchema, GenerateFilesResultSchema } from "@archite
 import { LlmCallError, type CallMeta, type LlmService } from "../agent/llm-service.js";
 import { GENERATE_FILE_V1, REFINE_FILE_V1, REFINE_PLAN_V1 } from "../agent/prompts/generate.v1.js";
 import { finalizeFiles, frameworkById, springStarterUrl, type FrameworkInfo } from "../generation/frameworks.js";
-import { findUnresolvedImports, moduleNames } from "../generation/local-imports.js";
+import {
+  findUnresolvedImports,
+  importedNames,
+  moduleNames,
+  packageRoot,
+  rewriteBrokenRelativeImports,
+  type UnresolvedImport,
+} from "../generation/local-imports.js";
 import { loadSpringStarter, type StarterFile } from "../generation/starter.js";
 import { OBSERVE_INCIDENT_V1 } from "../agent/prompts/observe.v1.js";
 import type { FileStore, JobRecord, ProjectStore } from "../store/types.js";
@@ -57,37 +64,68 @@ function errorCode(error: unknown): string {
 }
 
 /**
- * Makes every local import in the generated files resolve. Each broken file is rewritten once, with the
- * exact broken imports and the list of modules that exist as feedback. A file still broken after that
- * fails the job, so the project never saves code that cannot import its own modules.
+ * Makes every local import in the generated files resolve, in two steps:
+ *  1. A module that an import points at but nobody wrote is generated, with the names the imports use as
+ *     its contract. Rewriting the importers alone cannot fix this, because the names still need a home.
+ *  2. A file that still has a broken import is rewritten once, with the exact broken imports and the list
+ *     of modules that exist as feedback.
+ * Anything still broken fails the job, so the project never saves code that cannot import its own modules.
  */
 async function repairUnresolvedImports(
   llm: Pick<LlmService, "callStructured">,
   input: { files: StarterFile[]; context: Record<string, unknown>; meta: CallMeta; purposeFor: (path: string) => string },
 ): Promise<StarterFile[]> {
-  const problems = findUnresolvedImports(input.files);
-  if (problems.length === 0) return input.files;
+  // Step 0: a broken relative import whose module exists elsewhere is pointed at it, with no model call.
+  const byPath = new Map(rewriteBrokenRelativeImports(input.files).map((f) => [f.path, f]));
+  const callFile = (path: string, purpose: string, extra: Record<string, unknown>) =>
+    llm.callStructured({
+      schema: SingleFileSchema,
+      prompt: GENERATE_FILE_V1,
+      toolName: "emit_file",
+      toolDescription: "Return the complete content of the one file",
+      context: { ...input.context, file: { path, purpose }, ...extra, projectModules: [...moduleNames([...byPath.keys()])].sort() },
+      maxTokens: 8_000,
+      meta: input.meta,
+    });
 
-  const modules = [...moduleNames(input.files.map((f) => f.path))].sort();
-  const byPath = new Map(input.files.map((f) => [f.path, f]));
+  // Step 1: modules that are imported but do not exist.
+  // A relative import means a module next to the importer's package root (app/api/x.py -> app/database.py);
+  // an absolute import names its own path. Imports outside the project root cannot be created.
+  const missing = new Map<string, UnresolvedImport[]>();
+  for (const problem of findUnresolvedImports([...byPath.values()])) {
+    if (!/^[A-Za-z_][\w.]*$/.test(problem.target)) continue;
+    const leaf = problem.target.split(".").pop() ?? "";
+    const path = /^\s*from\s*\./.test(problem.statement)
+      ? [packageRoot(problem.path), `${leaf}.py`].filter((part) => part.length > 0).join("/")
+      : `${problem.target.split(".").join("/")}.py`;
+    missing.set(path, [...(missing.get(path) ?? []), problem]);
+  }
+  for (const [path, importers] of missing) {
+    if (!SAFE_PATH.test(path) || byPath.has(path)) continue;
+    const names = [...new Set(importers.flatMap((p) => importedNames(p.statement)))];
+    try {
+      const created = await callFile(path, `Module imported by ${[...new Set(importers.map((p) => p.path))].join(", ")}. It must define: ${names.join(", ")}`, {
+        importers: importers.map((p) => ({ path: p.path, statement: p.statement })),
+      });
+      byPath.set(path, { path, content: created.content });
+    } catch (error) {
+      if (!(error instanceof LlmCallError)) throw error;
+      // Not created; the check below fails the job.
+    }
+  }
+
+  // A module created above may now be the one a broken import was looking for: point those imports at it.
+  for (const file of rewriteBrokenRelativeImports([...byPath.values()])) byPath.set(file.path, file);
+
+  // Step 2: importers that still have a broken import.
+  const problems = findUnresolvedImports([...byPath.values()]);
   for (const path of new Set(problems.map((p) => p.path))) {
     const current = byPath.get(path);
     if (!current) continue;
     try {
-      const fixed = await llm.callStructured({
-        schema: SingleFileSchema,
-        prompt: GENERATE_FILE_V1,
-        toolName: "emit_file",
-        toolDescription: "Return the complete content of the one file",
-        context: {
-          ...input.context,
-          file: { path, purpose: input.purposeFor(path) },
-          current: current.content,
-          importProblems: problems.filter((p) => p.path === path).map((p) => ({ line: p.line, statement: p.statement, target: p.target })),
-          projectModules: modules,
-        },
-        maxTokens: 8_000,
-        meta: input.meta,
+      const fixed = await callFile(path, input.purposeFor(path), {
+        current: current.content,
+        importProblems: problems.filter((p) => p.path === path).map((p) => ({ line: p.line, statement: p.statement, target: p.target })),
       });
       byPath.set(path, { path, content: fixed.content });
     } catch (error) {
@@ -95,6 +133,7 @@ async function repairUnresolvedImports(
       // Left as it was; the check below fails the job.
     }
   }
+
   const repaired = [...byPath.values()];
   if (findUnresolvedImports(repaired).length > 0) throw new Error("unresolved_imports");
   return repaired;
