@@ -1,3 +1,4 @@
+import { fixFlatPythonImports } from "./python-imports.js";
 // The frameworks a project can be generated for. Versions are pinned here, so generated code never
 // depends on pins the model chose. Python projects get their requirements from these pins.
 
@@ -126,6 +127,7 @@ export function finalizeFiles(
 ): Array<{ path: string; content: string }> {
   let own = generated;
   if (framework.language === "python") {
+    own = fixFlatPythonImports(own);
     const existing = own.find((f) => f.path === "requirements.txt");
     own = [
       ...own.filter((f) => f.path !== "requirements.txt"),
