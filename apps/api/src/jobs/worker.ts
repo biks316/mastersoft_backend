@@ -3,6 +3,7 @@ import { AnalyzeIncidentOutputSchema, GenerateFilesResultSchema } from "@archite
 import { LlmCallError, type CallMeta, type LlmService } from "../agent/llm-service.js";
 import { GENERATE_FILE_V1, REFINE_FILE_V1, REFINE_PLAN_V1 } from "../agent/prompts/generate.v1.js";
 import { finalizeFiles, frameworkById, springStarterUrl, type FrameworkInfo } from "../generation/frameworks.js";
+import { pythonProjectHasNoTests, testFilesWithoutTests } from "../generation/test-files.js";
 import {
   findUnresolvedImports,
   importedNames,
@@ -35,6 +36,7 @@ const KNOWN_JOB_ERRORS = new Set([
   "framework_missing",
   "source_missing",
   "unresolved_imports",
+  "no_tests",
 ]);
 
 // Each file is one model call, so the number of files bounds the time and cost of a job.
@@ -134,8 +136,25 @@ async function repairUnresolvedImports(
     }
   }
 
+  // Step 3: test files with no test function. The sandbox runs pytest, which fails a project with no tests.
+  for (const path of testFilesWithoutTests([...byPath.values()])) {
+    const current = byPath.get(path);
+    if (!current) continue;
+    try {
+      const fixed = await callFile(path, "Pytest tests for the project: each test is a function named test_*", {
+        current: current.content,
+        testProblem: "This file defines no test function. Write pytest tests that exercise the project's code.",
+      });
+      byPath.set(path, { path, content: fixed.content });
+    } catch (error) {
+      if (!(error instanceof LlmCallError)) throw error;
+      // Left as it was; the check below fails the job.
+    }
+  }
+
   const repaired = [...byPath.values()];
   if (findUnresolvedImports(repaired).length > 0) throw new Error("unresolved_imports");
+  if (pythonProjectHasNoTests(repaired)) throw new Error("no_tests");
   return repaired;
 }
 
