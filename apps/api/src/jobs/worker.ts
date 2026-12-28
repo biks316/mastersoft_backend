@@ -1,8 +1,9 @@
 import { z } from "zod";
 import { AnalyzeIncidentOutputSchema, GenerateFilesResultSchema } from "@architect/shared";
-import { LlmCallError, type LlmService } from "../agent/llm-service.js";
+import { LlmCallError, type CallMeta, type LlmService } from "../agent/llm-service.js";
 import { GENERATE_FILE_V1, REFINE_FILE_V1, REFINE_PLAN_V1 } from "../agent/prompts/generate.v1.js";
 import { finalizeFiles, frameworkById, springStarterUrl, type FrameworkInfo } from "../generation/frameworks.js";
+import { findUnresolvedImports, moduleNames } from "../generation/local-imports.js";
 import { loadSpringStarter, type StarterFile } from "../generation/starter.js";
 import { OBSERVE_INCIDENT_V1 } from "../agent/prompts/observe.v1.js";
 import type { FileStore, JobRecord, ProjectStore } from "../store/types.js";
@@ -26,6 +27,7 @@ const KNOWN_JOB_ERRORS = new Set([
   "input_missing",
   "framework_missing",
   "source_missing",
+  "unresolved_imports",
 ]);
 
 // Each file is one model call, so the number of files bounds the time and cost of a job.
@@ -52,6 +54,50 @@ function errorCode(error: unknown): string {
   if (error instanceof LlmCallError) return error.code;
   if (error instanceof Error && KNOWN_JOB_ERRORS.has(error.message)) return error.message;
   return "job_failed";
+}
+
+/**
+ * Makes every local import in the generated files resolve. Each broken file is rewritten once, with the
+ * exact broken imports and the list of modules that exist as feedback. A file still broken after that
+ * fails the job, so the project never saves code that cannot import its own modules.
+ */
+async function repairUnresolvedImports(
+  llm: Pick<LlmService, "callStructured">,
+  input: { files: StarterFile[]; context: Record<string, unknown>; meta: CallMeta; purposeFor: (path: string) => string },
+): Promise<StarterFile[]> {
+  const problems = findUnresolvedImports(input.files);
+  if (problems.length === 0) return input.files;
+
+  const modules = [...moduleNames(input.files.map((f) => f.path))].sort();
+  const byPath = new Map(input.files.map((f) => [f.path, f]));
+  for (const path of new Set(problems.map((p) => p.path))) {
+    const current = byPath.get(path);
+    if (!current) continue;
+    try {
+      const fixed = await llm.callStructured({
+        schema: SingleFileSchema,
+        prompt: GENERATE_FILE_V1,
+        toolName: "emit_file",
+        toolDescription: "Return the complete content of the one file",
+        context: {
+          ...input.context,
+          file: { path, purpose: input.purposeFor(path) },
+          current: current.content,
+          importProblems: problems.filter((p) => p.path === path).map((p) => ({ line: p.line, statement: p.statement, target: p.target })),
+          projectModules: modules,
+        },
+        maxTokens: 8_000,
+        meta: input.meta,
+      });
+      byPath.set(path, { path, content: fixed.content });
+    } catch (error) {
+      if (!(error instanceof LlmCallError)) throw error;
+      // Left as it was; the check below fails the job.
+    }
+  }
+  const repaired = [...byPath.values()];
+  if (findUnresolvedImports(repaired).length > 0) throw new Error("unresolved_imports");
+  return repaired;
 }
 
 /** Relative paths only: no absolute paths, no "..", no odd characters. */
@@ -134,7 +180,12 @@ export async function processJob(message: JobMessage, deps: WorkerDeps): Promise
           }
         }
         if (generated.length === 0 && lastModelError) throw lastModelError;
-        files = generated;
+        files = await repairUnresolvedImports(deps.llm, {
+          files: generated,
+          context: { ...context, framework: frameworkContext },
+          meta,
+          purposeFor: (path) => plan.files.find((f) => f.path === path)?.purpose ?? "Project file",
+        });
       } else {
         // Refine: ask which files the change touches, then rewrite each one with the change applied.
         if (!job.inputKey) throw new Error("input_missing");
@@ -177,7 +228,12 @@ export async function processJob(message: JobMessage, deps: WorkerDeps): Promise
           });
           byPath.set(change.path, { path: change.path, content: single.content });
         }
-        files = [...byPath.values()];
+        files = await repairUnresolvedImports(deps.llm, {
+          files: [...byPath.values()],
+          context: { ...context, framework: frameworkContext },
+          meta,
+          purposeFor: () => "Apply the change request to this file",
+        });
       }
 
       await setJob({ progress: { done: files.length, total: files.length } });
