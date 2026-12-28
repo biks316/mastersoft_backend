@@ -11,10 +11,17 @@ export interface RouteContext {
   traceId: string;
 }
 
-export interface RouteResult {
-  status: number;
-  body: unknown;
-}
+/** Writes one event to a streamed response. Each event is one JSON object on its own line. */
+export type StreamEmit = (event: Record<string, unknown>) => void;
+
+/**
+ * A route answers with a JSON body, or with a stream of newline-delimited JSON events. A stream
+ * starts with its status and ends with the handler returning. A failure after the stream starts is
+ * sent as a final { type: "error" } event, because the status line has already gone out.
+ */
+export type RouteResult =
+  | { status: number; body: unknown }
+  | { status: number; stream: (emit: StreamEmit) => Promise<void> };
 
 export interface Route {
   method: "GET" | "POST";
@@ -194,7 +201,31 @@ export function createRequestHandler(deps: AppDeps) {
       const body = method === "POST" ? await readBody(req, maxBody) : {};
       const result = await route.handler({ principal, params, body, traceId });
       status = result.status;
-      send(res, status, result.body);
+      if ("stream" in result) {
+        res.writeHead(status, { "content-type": "application/x-ndjson", "cache-control": "no-store" });
+        try {
+          await result.stream((event) => {
+            res.write(`${JSON.stringify(event)}\n`);
+          });
+        } catch (error) {
+          const failure = toFailure(error);
+          if (failure.logged) {
+            log({ event: "http_error", traceId, route: routeLabel, errorName: failure.errorName, errorCode: failure.error, issues: failure.issues });
+          }
+          res.write(
+            `${JSON.stringify({
+              type: "error",
+              error: failure.error,
+              message: failure.message,
+              traceId,
+              ...(failure.details !== undefined ? { details: failure.details } : {}),
+            })}\n`,
+          );
+        }
+        res.end();
+      } else {
+        send(res, status, result.body);
+      }
     } catch (error) {
       // Every error response has { error, message, traceId }. The message is safe to show in the UI.
       const failure = toFailure(error);
