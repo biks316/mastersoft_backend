@@ -68,3 +68,43 @@ export function findUnresolvedImports(files: Array<{ path: string; content: stri
   }
   return problems;
 }
+
+/** The names a Python import statement brings in, e.g. "from app.db import Base, get_db" gives Base and get_db. */
+export function importedNames(statement: string): string[] {
+  const match = /\bimport\s+(.+)$/.exec(statement);
+  if (!match) return [];
+  return (match[1] ?? "")
+    .replace(/[()]/g, "")
+    .split(",")
+    .map((part) => (part.trim().split(/\s+as\s+/)[0] ?? "").trim())
+    .filter((name) => /^[A-Za-z_]\w*$/.test(name));
+}
+
+/**
+ * Rewrites a broken relative import to an existing module, when exactly one project module has the same
+ * last name. `from.schemas import X` in app/api/v1/endpoints/books.py becomes `from app.schemas import X`
+ * when app/schemas.py exists. Imports with no single match are left for the caller.
+ */
+export function rewriteBrokenRelativeImports(files: Array<{ path: string; content: string }>): Array<{ path: string; content: string }> {
+  const modules = moduleNames(files.map((f) => f.path));
+  const problems = findUnresolvedImports(files).filter((p) => /^\s*from\s*\./.test(p.statement));
+  if (problems.length === 0) return files;
+
+  const byPath = new Map(files.map((f) => [f.path, f]));
+  for (const problem of problems) {
+    const leaf = problem.target.split(".").pop() ?? "";
+    const candidates = [...modules].filter((m) => m === leaf || m.endsWith(`.${leaf}`));
+    const file = byPath.get(problem.path);
+    if (candidates.length !== 1 || !file || !/^[A-Za-z_][\w.]*$/.test(candidates[0] ?? "")) continue;
+    const lines = file.content.split("\n");
+    const index = problem.line - 1;
+    lines[index] = (lines[index] ?? "").replace(/from\s*\.+[\w.]*/, `from ${candidates[0]}`);
+    byPath.set(problem.path, { path: problem.path, content: lines.join("\n") });
+  }
+  return [...byPath.values()];
+}
+
+/** The top-level package a file lives in, e.g. "app" for app/api/x.py. Empty for a top-level file. */
+export function packageRoot(path: string): string {
+  return path.includes("/") ? (path.split("/")[0] ?? "") : "";
+}

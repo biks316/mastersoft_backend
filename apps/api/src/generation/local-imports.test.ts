@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { findUnresolvedImports, moduleNames } from "./local-imports.js";
+import { findUnresolvedImports, importedNames, moduleNames, packageRoot, rewriteBrokenRelativeImports } from "./local-imports.js";
 
 describe("findUnresolvedImports", () => {
   it("reports a relative import of a module nobody generated, which is the FastAPI case", () => {
@@ -61,5 +61,46 @@ describe("moduleNames", () => {
     expect([...moduleNames(["app/__init__.py", "app/api/v1/x.py", "main.py"])].sort()).toEqual(
       ["app", "app.api", "app.api.v1", "app.api.v1.x", "main"],
     );
+  });
+});
+
+describe("importedNames", () => {
+  it("reads the names an import brings in", () => {
+    expect(importedNames("from.database import Base")).toEqual(["Base"]);
+    expect(importedNames("from app.db import Base, get_db as db")).toEqual(["Base", "get_db"]);
+    expect(importedNames("from x import (a, b)")).toEqual(["a", "b"]);
+    expect(importedNames("import os")).toEqual(["os"]);
+  });
+});
+
+describe("rewriteBrokenRelativeImports", () => {
+  it("points a broken relative import at the one existing module with that name", () => {
+    const fixed = rewriteBrokenRelativeImports([
+      { path: "app/schemas.py", content: "" },
+      { path: "app/models.py", content: "" },
+      { path: "app/api/v1/endpoints/books.py", content: "from.schemas import Book\nfrom .models import Loan\n" },
+    ]);
+    expect(fixed.find((f) => f.path === "app/api/v1/endpoints/books.py")?.content).toBe(
+      "from app.schemas import Book\nfrom app.models import Loan\n",
+    );
+    expect(findUnresolvedImports(fixed)).toEqual([]);
+  });
+
+  it("leaves an import alone when no module, or more than one, has its name", () => {
+    const none = rewriteBrokenRelativeImports([{ path: "app/api/x.py", content: "from.database import Base\n" }]);
+    expect(none[0]?.content).toBe("from.database import Base\n");
+    const two = rewriteBrokenRelativeImports([
+      { path: "a/schemas.py", content: "" },
+      { path: "b/schemas.py", content: "" },
+      { path: "app/api/x.py", content: "from.schemas import Base\n" },
+    ]);
+    expect(two.find((f) => f.path === "app/api/x.py")?.content).toBe("from.schemas import Base\n");
+  });
+});
+
+describe("packageRoot", () => {
+  it("returns the top-level package of a file", () => {
+    expect(packageRoot("app/api/v1/x.py")).toBe("app");
+    expect(packageRoot("main.py")).toBe("");
   });
 });
