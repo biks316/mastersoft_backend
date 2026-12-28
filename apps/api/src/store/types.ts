@@ -1,3 +1,4 @@
+import { ApiError } from "../http/errors.js";
 import type {
   DesignAdrOutput,
   DesignOptionsOutput,
@@ -84,10 +85,9 @@ export interface ProjectStore {
 }
 
 /** A design write lost a race: the state changed since the caller read it, or the version already exists. */
-export class DesignConflictError extends Error {
-  readonly code = "design_conflict";
+export class DesignConflictError extends ApiError {
   constructor(message = "The design changed since you loaded it. Reload and try again.") {
-    super(message);
+    super(409, "design_conflict", message);
     this.name = "DesignConflictError";
   }
 }

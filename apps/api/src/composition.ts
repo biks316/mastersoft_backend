@@ -8,6 +8,10 @@ import { createMemoryFileStore, createMemoryProjectStore } from "./store/memory.
 import { createDynamoProjectStore, createS3FileStore } from "./store/aws.js";
 import type { FileStore, ProjectStore } from "./store/types.js";
 import { createProjectRoutes } from "./routes/projects.js";
+import { createDesignRoutes } from "./routes/design.js";
+import { loadFeatureFlags, type FeatureFlags } from "./config/feature-flags.js";
+import { loadArchitectureRules } from "./design/rules/load.js";
+import type { ArchitectureRules } from "./design/rules/schema.js";
 import { createSandboxRoutes } from "./sandbox/routes.js";
 import { createEcsSandboxTasks, createS3SandboxObjects } from "./sandbox/aws.js";
 import type { SandboxDeps } from "./sandbox/service.js";
@@ -22,6 +26,9 @@ export interface Dependencies {
   rateLimiter?: RateLimiter;
   /** Sandbox runs. Absent when the server has no sandbox settings. */
   sandbox?: SandboxDeps;
+  flags: FeatureFlags;
+  /** The team's architecture rules, validated at startup. */
+  designRules: ArchitectureRules;
 }
 
 export function healthRoute(): Route {
@@ -33,10 +40,16 @@ export function healthRoute(): Route {
   };
 }
 
-export function buildRoutes(deps: Pick<Dependencies, "store" | "files" | "queue" | "llm" | "sandbox">): Route[] {
+export function buildRoutes(
+  deps: Pick<Dependencies, "store" | "files" | "queue" | "llm" | "sandbox" | "flags" | "designRules">,
+): Route[] {
   return [
     healthRoute(),
     ...createProjectRoutes(deps),
+    // The collaborative design flow sits behind its flag. With the flag off, its endpoints do not exist.
+    ...(deps.flags.collaborativeDesign
+      ? createDesignRoutes({ store: deps.store, files: deps.files, llm: deps.llm, rules: deps.designRules })
+      : []),
     ...createSandboxRoutes({ store: deps.store, files: deps.files, ...(deps.sandbox ? { sandbox: deps.sandbox } : {}) }),
   ];
 }
@@ -51,6 +64,8 @@ export function createLocalDependencies(overrides: Partial<Dependencies> = {}): 
     llm,
     authenticator: overrides.authenticator ?? createAuthenticator({ teamClaim: "custom:team_id" }),
     ...(overrides.rateLimiter ? { rateLimiter: overrides.rateLimiter } : {}),
+    flags: overrides.flags ?? loadFeatureFlags(),
+    designRules: overrides.designRules ?? loadArchitectureRules(),
   };
 }
 
@@ -87,7 +102,12 @@ export function createProductionDependencies(env: NodeJS.ProcessEnv, log: LogSin
 
   const limit = Number(env["LLM_RATE_LIMIT_PER_MINUTE"] ?? 20);
   const sandbox = createSandboxDeps(env, bucket, log);
+  // Read at startup. A broken rules file or flags file stops the server here.
+  const flags = loadFeatureFlags();
+  const designRules = loadArchitectureRules();
   return {
+    flags,
+    designRules,
     store: createDynamoProjectStore(tableName),
     files: createS3FileStore(bucket),
     queue: createSqsJobQueue(queueUrl),

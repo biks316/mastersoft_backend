@@ -55,7 +55,7 @@ const SaveGeneratedFileSchema = z.object({
   content: z.string().min(1).max(200_000),
 });
 
-function parse<S extends z.ZodType>(schema: S, body: unknown): z.output<S> {
+export function parse<S extends z.ZodType>(schema: S, body: unknown): z.output<S> {
   const result = schema.safeParse(body);
   if (!result.success) {
     throw badRequest(
@@ -66,19 +66,19 @@ function parse<S extends z.ZodType>(schema: S, body: unknown): z.output<S> {
   return result.data;
 }
 
-function principalOf(ctx: RouteContext): Principal {
+export function principalOf(ctx: RouteContext): Principal {
   if (!ctx.principal) throw new ApiError(401, "unauthorized");
   return ctx.principal;
 }
 
 /** Looks up the project inside the caller's team. Another team's project is reported as not found. */
-async function loadProject(deps: ProjectRouteDeps, teamId: string, projectId: string): Promise<ProjectRecord> {
+export async function loadProject(deps: { store: ProjectStore }, teamId: string, projectId: string): Promise<ProjectRecord> {
   const project = await deps.store.getProject(teamId, projectId);
   if (!project) throw notFound("project_not_found");
   return project;
 }
 
-function requireSpec(project: ProjectRecord): NonNullable<ProjectRecord["spec"]> {
+export function requireSpec(project: ProjectRecord): NonNullable<ProjectRecord["spec"]> {
   if (!project.spec) throw new ApiError(409, "spec_not_finalized");
   return project.spec;
 }
