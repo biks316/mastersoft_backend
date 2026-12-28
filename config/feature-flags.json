@@ -1,0 +1,4 @@
+{
+  "$comment": "Feature flags for the API. Edit here and redeploy. Missing keys use the defaults in apps/api/src/config/feature-flags.ts.",
+  "collaborativeDesign": true
+}

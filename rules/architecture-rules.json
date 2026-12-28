@@ -1,0 +1,327 @@
+{
+  "$comment": "STARTER RULES. Placeholder values written for the collaborative design module. Replace with the team's real rules. Hard rules block a design or a patch. Soft rules only change the ranking of templates. Costs are rough USD per month estimates.",
+  "version": 1,
+  "defaultTemplate": "serverless-api",
+  "lowConfidenceThreshold": 0.6,
+  "maxClarifyingQuestions": 3,
+  "budget": {
+    "maxMonthlyUsd": 300
+  },
+  "signals": [
+    {
+      "id": "high-throughput",
+      "keywords": [
+        "thousands of requests",
+        "high traffic",
+        "peak",
+        "millions",
+        "requests per second"
+      ],
+      "question": "What is the expected peak request rate?"
+    },
+    {
+      "id": "background-jobs",
+      "keywords": [
+        "background",
+        "async",
+        "batch",
+        "nightly",
+        "scheduled",
+        "queue"
+      ],
+      "question": "Do any tasks run in the background or on a schedule?"
+    },
+    {
+      "id": "relational-data",
+      "keywords": [
+        "relational",
+        "sql",
+        "postgres",
+        "transaction",
+        "invoice",
+        "ledger"
+      ],
+      "question": "Do you need strict transactions across several related records?"
+    },
+    {
+      "id": "realtime",
+      "keywords": [
+        "realtime",
+        "real-time",
+        "live updates",
+        "websocket"
+      ],
+      "question": "Do users need live updates without refreshing the page?"
+    }
+  ],
+  "templates": [
+    {
+      "id": "serverless-api",
+      "name": "Serverless API",
+      "decisionTitle": "Serverless API on managed services",
+      "components": [
+        {
+          "id": "web",
+          "name": "Web client",
+          "type": "frontend",
+          "public": true,
+          "costMonthlyUsd": 0
+        },
+        {
+          "id": "api",
+          "name": "API (Lambda behind API Gateway)",
+          "type": "api",
+          "technology": "API Gateway, Lambda",
+          "public": true,
+          "costMonthlyUsd": 20
+        },
+        {
+          "id": "db",
+          "name": "Data store",
+          "type": "database",
+          "technology": "DynamoDB",
+          "costMonthlyUsd": 25
+        },
+        {
+          "id": "files",
+          "name": "Object storage",
+          "type": "storage",
+          "technology": "S3",
+          "costMonthlyUsd": 5
+        }
+      ],
+      "connections": [
+        {
+          "id": "c-web-api",
+          "from": "web",
+          "to": "api",
+          "protocol": "HTTPS"
+        },
+        {
+          "id": "c-api-db",
+          "from": "api",
+          "to": "db",
+          "protocol": "SDK"
+        },
+        {
+          "id": "c-api-files",
+          "from": "api",
+          "to": "files",
+          "protocol": "SDK"
+        }
+      ]
+    },
+    {
+      "id": "containerized-api",
+      "name": "Containers with a relational database",
+      "decisionTitle": "Containers behind a load balancer with a managed relational database",
+      "components": [
+        {
+          "id": "web",
+          "name": "Web client",
+          "type": "frontend",
+          "public": true,
+          "costMonthlyUsd": 0
+        },
+        {
+          "id": "lb",
+          "name": "Load balancer",
+          "type": "gateway",
+          "technology": "ALB",
+          "public": true,
+          "costMonthlyUsd": 20
+        },
+        {
+          "id": "api",
+          "name": "API service",
+          "type": "api",
+          "technology": "ECS Fargate",
+          "costMonthlyUsd": 45
+        },
+        {
+          "id": "db",
+          "name": "Relational database",
+          "type": "database",
+          "technology": "RDS PostgreSQL",
+          "costMonthlyUsd": 60
+        }
+      ],
+      "connections": [
+        {
+          "id": "c-web-lb",
+          "from": "web",
+          "to": "lb",
+          "protocol": "HTTPS"
+        },
+        {
+          "id": "c-lb-api",
+          "from": "lb",
+          "to": "api",
+          "protocol": "HTTP"
+        },
+        {
+          "id": "c-api-db",
+          "from": "api",
+          "to": "db",
+          "protocol": "SQL"
+        }
+      ]
+    },
+    {
+      "id": "event-driven",
+      "name": "Event-driven with a queue and workers",
+      "decisionTitle": "Event-driven processing with a queue for background work",
+      "components": [
+        {
+          "id": "web",
+          "name": "Web client",
+          "type": "frontend",
+          "public": true,
+          "costMonthlyUsd": 0
+        },
+        {
+          "id": "api",
+          "name": "Ingest API",
+          "type": "api",
+          "technology": "API Gateway, Lambda",
+          "public": true,
+          "costMonthlyUsd": 20
+        },
+        {
+          "id": "queue",
+          "name": "Work queue",
+          "type": "queue",
+          "technology": "SQS",
+          "costMonthlyUsd": 5
+        },
+        {
+          "id": "worker",
+          "name": "Background worker",
+          "type": "worker",
+          "technology": "Lambda",
+          "costMonthlyUsd": 15
+        },
+        {
+          "id": "db",
+          "name": "Data store",
+          "type": "database",
+          "technology": "DynamoDB",
+          "costMonthlyUsd": 25
+        }
+      ],
+      "connections": [
+        {
+          "id": "c-web-api",
+          "from": "web",
+          "to": "api",
+          "protocol": "HTTPS"
+        },
+        {
+          "id": "c-api-queue",
+          "from": "api",
+          "to": "queue",
+          "protocol": "SDK"
+        },
+        {
+          "id": "c-queue-worker",
+          "from": "queue",
+          "to": "worker",
+          "protocol": "event"
+        },
+        {
+          "id": "c-worker-db",
+          "from": "worker",
+          "to": "db",
+          "protocol": "SDK"
+        }
+      ]
+    }
+  ],
+  "hardRules": [
+    {
+      "id": "no-public-database",
+      "description": "A database must not be reachable from the internet.",
+      "kind": "exclude_component",
+      "match": {
+        "type": "database",
+        "public": true
+      }
+    },
+    {
+      "id": "no-frontend-to-database",
+      "description": "A frontend must not connect straight to a database.",
+      "kind": "exclude_connection",
+      "from": {
+        "type": "frontend"
+      },
+      "to": {
+        "type": "database"
+      }
+    },
+    {
+      "id": "api-needs-data-store",
+      "description": "Every API needs a data store or a queue it can reach.",
+      "kind": "require_neighbor",
+      "when": {
+        "type": "api"
+      },
+      "has": [
+        {
+          "type": "database"
+        },
+        {
+          "type": "queue"
+        }
+      ]
+    },
+    {
+      "id": "worker-needs-queue",
+      "description": "A background worker needs a queue to read from.",
+      "kind": "require_neighbor",
+      "when": {
+        "type": "worker"
+      },
+      "has": {
+        "type": "queue"
+      }
+    },
+    {
+      "id": "no-serverless-for-long-jobs",
+      "description": "Long background jobs do not fit the serverless template.",
+      "kind": "exclude_template",
+      "templateId": "serverless-api",
+      "when": {
+        "signal": "background-jobs"
+      }
+    }
+  ],
+  "softRules": [
+    {
+      "id": "prefer-serverless-low-ops",
+      "description": "Serverless means less operations work by default.",
+      "templateId": "serverless-api",
+      "weight": 0.1
+    },
+    {
+      "id": "prefer-relational-containers",
+      "description": "Strict transactions favour a relational database.",
+      "templateId": "containerized-api",
+      "signal": "relational-data",
+      "weight": 0.3
+    },
+    {
+      "id": "prefer-queue-for-background",
+      "description": "Background work fits a queue and workers.",
+      "templateId": "event-driven",
+      "signal": "background-jobs",
+      "weight": 0.3
+    },
+    {
+      "id": "prefer-queue-for-peaks",
+      "description": "Spiky traffic is absorbed better by a queue.",
+      "templateId": "event-driven",
+      "signal": "high-throughput",
+      "weight": 0.2
+    }
+  ]
+}
