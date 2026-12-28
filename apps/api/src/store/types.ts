@@ -1,6 +1,8 @@
 import type {
   DesignAdrOutput,
   DesignOptionsOutput,
+  DesignRecord,
+  DesignVersion,
   GeneratePlanOutput,
   ProjectSpec,
   ProjectSpecDraft,
@@ -66,6 +68,33 @@ export interface ProjectStore {
   putProject(record: ProjectRecord): Promise<void>;
   getJob(teamId: string, jobId: string): Promise<JobRecord | null>;
   putJob(record: JobRecord): Promise<void>;
+
+  /** The project's collaborative design state, or null when none was started. */
+  getDesign(teamId: string, projectId: string): Promise<DesignRecord | null>;
+  /**
+   * Writes the design state. `expectedRev` is the rev the caller read (0 when creating). The write is
+   * refused with DesignConflictError when the stored rev differs, so two edits cannot both apply.
+   */
+  putDesign(teamId: string, record: DesignRecord, expectedRev: number): Promise<void>;
+  /** Stores one version. Versions are create-only: an existing version number is refused, never overwritten. */
+  putDesignVersion(teamId: string, projectId: string, version: DesignVersion): Promise<void>;
+  getDesignVersion(teamId: string, projectId: string, version: number): Promise<DesignVersion | null>;
+  /** Every stored version of the design, oldest first. */
+  listDesignVersions(teamId: string, projectId: string): Promise<DesignVersion[]>;
+}
+
+/** A design write lost a race: the state changed since the caller read it, or the version already exists. */
+export class DesignConflictError extends Error {
+  readonly code = "design_conflict";
+  constructor(message = "The design changed since you loaded it. Reload and try again.") {
+    super(message);
+    this.name = "DesignConflictError";
+  }
+}
+
+/** Ids go into storage keys, so they may not contain the separator. */
+export function assertKeySafe(id: string): void {
+  if (id.includes("#") || id.length === 0) throw new Error("invalid id for storage key");
 }
 
 export interface FileStore {

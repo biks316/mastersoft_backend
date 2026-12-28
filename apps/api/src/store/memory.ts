@@ -1,10 +1,14 @@
-import type { FileStore, JobRecord, ProjectRecord, ProjectStore } from "./types.js";
+import type { DesignRecord, DesignVersion } from "@architect/shared";
+import { assertKeySafe, DesignConflictError, type FileStore, type JobRecord, type ProjectRecord, type ProjectStore } from "./types.js";
 
 /** In-process store for tests and local runs. Data is lost on restart. */
 export function createMemoryProjectStore(): ProjectStore {
   const projects = new Map<string, ProjectRecord>();
   const jobs = new Map<string, JobRecord>();
+  const designs = new Map<string, DesignRecord>();
+  const versions = new Map<string, DesignVersion>();
   const pk = (teamId: string, id: string) => `${teamId}\u0000${id}`;
+  const versionKey = (teamId: string, projectId: string, version: number) => `${pk(teamId, projectId)}\u0000${version}`;
   return {
     async getProject(teamId, projectId) {
       const r = projects.get(pk(teamId, projectId));
@@ -25,6 +29,34 @@ export function createMemoryProjectStore(): ProjectStore {
     },
     async putJob(record) {
       jobs.set(pk(record.teamId, record.id), structuredClone(record));
+    },
+    async getDesign(teamId, projectId) {
+      const r = designs.get(pk(teamId, projectId));
+      return r ? structuredClone(r) : null;
+    },
+    async putDesign(teamId, record, expectedRev) {
+      assertKeySafe(record.projectId);
+      const key = pk(teamId, record.projectId);
+      const stored = designs.get(key)?.rev ?? 0;
+      if (stored !== expectedRev) throw new DesignConflictError();
+      designs.set(key, structuredClone(record));
+    },
+    async putDesignVersion(teamId, projectId, version) {
+      assertKeySafe(projectId);
+      const key = versionKey(teamId, projectId, version.version);
+      if (versions.has(key)) throw new DesignConflictError(`Design version ${version.version} already exists.`);
+      versions.set(key, structuredClone(version));
+    },
+    async getDesignVersion(teamId, projectId, version) {
+      const r = versions.get(versionKey(teamId, projectId, version));
+      return r ? structuredClone(r) : null;
+    },
+    async listDesignVersions(teamId, projectId) {
+      const prefix = `${pk(teamId, projectId)}\u0000`;
+      return [...versions.entries()]
+        .filter(([key]) => key.startsWith(prefix))
+        .map(([, r]) => structuredClone(r))
+        .sort((a, b) => a.version - b.version);
     },
   };
 }
