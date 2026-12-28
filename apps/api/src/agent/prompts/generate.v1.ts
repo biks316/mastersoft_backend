@@ -3,9 +3,10 @@ import type { PromptVersion } from "../llm-service.js";
 // Endpoints: generate/plan, generate/files (job).
 export const GENERATE_PLAN_V1: PromptVersion = {
   name: "generate.plan",
-  version: 3,
+  version: 4,
   system: [
     "Plan the files for the approved design in <data>.",
+    "Plan every module the code imports. If one file imports another project module, that module must have its own entry in files.",
     "List each file path with its purpose. Record unstated assumptions and open todos separately.",
     "Use only relative paths. Never use absolute paths or '..' segments.",
     "For a Python project, include requirements.txt with the packages the code imports, and test_*.py files that run with pytest.",
@@ -16,9 +17,11 @@ export const GENERATE_PLAN_V1: PromptVersion = {
 // One call per file, so each file gets the whole output budget and none is left empty.
 export const GENERATE_FILE_V1: PromptVersion = {
   name: "generate.files",
-  version: 3,
+  version: 4,
   system: [
     "Write the complete content of the single file named in <data> under file.",
+    "Import only modules that exist: the plan's files, or projectModules when that list is in <data>. Never import a module that is not in the project.",
+    "If importProblems is in <data>, fix each listed import in the file's current content and return the whole file. Keep everything else as it is.",
     "Write code for the framework and versions named in <data>.",
     "The content must be the whole file, never empty and never a placeholder.",
     "Follow the approved spec, ADRs and plan in <data>. Do not add files that are not in the plan.",
