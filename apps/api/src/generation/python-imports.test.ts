@@ -61,4 +61,20 @@ describe("finalizeFiles with a Python framework", () => {
     expect(out.find((f) => f.path === "app.py")?.content).toBe("from models import Book\n");
     expect(out.find((f) => f.path === "test_app.py")?.content).toBe("from models import Book\n");
   });
+
+  it("lists a package the code imports even when the model's requirements.txt leaves it out", () => {
+    const flask = frameworkById("flask");
+    if (!flask) throw new Error("flask framework missing");
+    const out = finalizeFiles(
+      [],
+      [
+        { path: "requirements.txt", content: "flask\n" },
+        { path: "models.py", content: "from flask_sqlalchemy import SQLAlchemy\n" },
+        { path: "app.py", content: "from models import db\n" },
+      ],
+      flask,
+    );
+    const requirements = out.find((f) => f.path === "requirements.txt")?.content ?? "";
+    expect(requirements.split("\n")).toEqual(expect.arrayContaining(["flask==3.0.3", "flask-sqlalchemy"]));
+  });
 });

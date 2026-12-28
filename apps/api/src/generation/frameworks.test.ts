@@ -40,3 +40,10 @@ describe("starter zip", () => {
     expect(files).toEqual(["app/pom.xml", "app/src/main/java/App.java"]);
   });
 });
+
+describe("Python requirements from the code", () => {
+  it("adds a package the code imports even when the model's requirements.txt leaves it out", () => {
+    const text = mergePythonRequirements("flask==2.0.1\n", { flask: "3.0.3" }, ["Flask-SQLAlchemy"]);
+    expect(text.split("\n").filter(Boolean)).toEqual(["flask==3.0.3", "flask-sqlalchemy"]);
+  });
+});

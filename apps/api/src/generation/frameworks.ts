@@ -1,4 +1,5 @@
 import { fixFlatPythonImports } from "./python-imports.js";
+import { thirdPartyPackages } from "./python-deps.js";
 // The frameworks a project can be generated for. Versions are pinned here, so generated code never
 // depends on pins the model chose. Python projects get their requirements from these pins.
 
@@ -84,9 +85,17 @@ function packageName(raw: string): string {
  * Builds requirements.txt from the framework pins plus the packages the model listed.
  * Versions the model chose are dropped: pinned packages use the framework pins, and the rest install latest.
  */
-export function mergePythonRequirements(modelText: string | null, pins: Record<string, string>): string {
+export function mergePythonRequirements(
+  modelText: string | null,
+  pins: Record<string, string>,
+  /** Packages the code imports. Each one is listed, even when the model's file left it out. */
+  required: readonly string[] = [],
+): string {
   const pinned = new Map(Object.entries(pins).map(([name, version]) => [packageName(name), version]));
   const extras = new Set<string>();
+  for (const name of required) {
+    if (!pinned.has(packageName(name))) extras.add(packageName(name));
+  }
   for (const rawLine of (modelText ?? "").split("\n")) {
     const line = rawLine.split("#")[0]?.trim() ?? "";
     if (!line || line.startsWith("-") || line.includes("://")) continue;
@@ -131,7 +140,7 @@ export function finalizeFiles(
     const existing = own.find((f) => f.path === "requirements.txt");
     own = [
       ...own.filter((f) => f.path !== "requirements.txt"),
-      { path: "requirements.txt", content: mergePythonRequirements(existing?.content ?? null, framework.pins) },
+      { path: "requirements.txt", content: mergePythonRequirements(existing?.content ?? null, framework.pins, thirdPartyPackages(own)) },
     ];
   }
   const byPath = new Map<string, { path: string; content: string }>();
